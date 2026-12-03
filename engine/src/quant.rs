@@ -24,7 +24,10 @@ pub enum GgmlType {
     Q4K,
     Q5K,
     Q6K,
+    IQ4NL,
+    IQ4XS,
     BF16,
+    Q2_0,
 }
 
 impl GgmlType {
@@ -42,7 +45,10 @@ impl GgmlType {
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
+            20 => Self::IQ4NL,
+            23 => Self::IQ4XS,
             30 => Self::BF16,
+            42 => Self::Q2_0,
             _ => return None,
         })
     }
@@ -62,6 +68,9 @@ impl GgmlType {
             Self::Q4K => (256, 144),
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
+            Self::IQ4NL => (32, 18),
+            Self::IQ4XS => (256, 136),
+            Self::Q2_0 => (64, 18),
         }
     }
 
@@ -85,10 +94,15 @@ impl GgmlType {
                 | Self::BF16
                 | Self::Q4_0
                 | Self::Q4_1
+                | Self::Q5_0
                 | Self::Q8_0
+                | Self::Q2_0
+                | Self::Q3K
                 | Self::Q4K
                 | Self::Q5K
                 | Self::Q6K
+                | Self::IQ4NL
+                | Self::IQ4XS
         )
     }
 }
@@ -153,6 +167,36 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 }
 
 /// Dequantize one row of `n` elements
+/// The 16 levels of the non-linear 4-bit types (ggml's `kvalues_iq4nl`)
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// The 6-bit scale of sub-block `ib` (of 32 elements) of an iq4_xs block, minus 32
+#[inline]
+fn iq4xs_scale(b: &[u8], ib: usize) -> i32 {
+    let sh = rd16(b, 2);
+    let lo = (b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF;
+    let hi = ((sh >> (2 * ib)) & 3) as u8;
+    (lo | (hi << 4)) as i32 - 32
+}
+
+/// The 16 signed 6-bit scales of a q3_K block (`sraw`: its 12 scale bytes)
+#[inline]
+fn q3k_scales(sraw: &[u8]) -> [i8; 16] {
+    let mut scales = [0i8; 16];
+    for (j, s) in scales.iter_mut().enumerate() {
+        let lo = if j < 8 {
+            sraw[j] & 0xF
+        } else {
+            sraw[j - 8] >> 4
+        };
+        let hi = (sraw[8 + j % 4] >> (2 * (j / 4))) & 3;
+        *s = ((lo | (hi << 4)) as i8).wrapping_sub(32);
+    }
+    scales
+}
+
 pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
     let n = dst.len();
     match ty {
@@ -250,17 +294,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
             for (b, y) in src.chunks_exact(110).zip(dst.chunks_exact_mut(256)) {
                 let (hm, qs, sraw) = (&b[0..32], &b[32..96], &b[96..108]);
                 let d_all = f16_to_f32(rd16(b, 108));
-                // unpack the 16 6-bit scales
-                let mut scales = [0i8; 16];
-                for j in 0..16 {
-                    let lo = if j < 8 {
-                        sraw[j] & 0xF
-                    } else {
-                        sraw[j - 8] >> 4
-                    };
-                    let hi = (sraw[8 + j % 4] >> (2 * (j / 4))) & 3;
-                    scales[j] = ((lo | (hi << 4)) as i8).wrapping_sub(32);
-                }
+                let scales = q3k_scales(sraw);
                 let mut yi = 0;
                 let mut is = 0;
                 let mut m = 1u8;
@@ -279,6 +313,37 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
                             }
                         }
                         m <<= 1;
+                    }
+                }
+            }
+        }
+        GgmlType::Q2_0 => {
+            // 2 bits per element in order, 00 = -1 .. 11 = +2
+            for (b, y) in src.chunks_exact(18).zip(dst.chunks_exact_mut(64)) {
+                let d = f16_to_f32(rd16(b, 0));
+                for (j, y) in y.iter_mut().enumerate() {
+                    *y = (((b[2 + j / 4] >> (2 * (j % 4))) & 3) as i32 - 1) as f32 * d;
+                }
+            }
+        }
+        GgmlType::IQ4NL => {
+            for (b, y) in src.chunks_exact(18).zip(dst.chunks_exact_mut(32)) {
+                let d = f16_to_f32(rd16(b, 0));
+                for j in 0..16 {
+                    y[j] = d * KVALUES_IQ4NL[(b[2 + j] & 0xF) as usize] as f32;
+                    y[j + 16] = d * KVALUES_IQ4NL[(b[2 + j] >> 4) as usize] as f32;
+                }
+            }
+        }
+        GgmlType::IQ4XS => {
+            for (b, y) in src.chunks_exact(136).zip(dst.chunks_exact_mut(256)) {
+                let d = f16_to_f32(rd16(b, 0));
+                for ib in 0..8 {
+                    let dl = d * iq4xs_scale(b, ib) as f32;
+                    let qs = &b[8 + 16 * ib..];
+                    for j in 0..16 {
+                        y[32 * ib + j] = dl * KVALUES_IQ4NL[(qs[j] & 0xF) as usize] as f32;
+                        y[32 * ib + j + 16] = dl * KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
                     }
                 }
             }
@@ -422,7 +487,12 @@ pub fn dot(ty: GgmlType, w: &[u8], xf: &[f32], xq: Option<Q8Slice<'_>>) -> f32 {
             match ty {
                 GgmlType::Q4_0 => dot_q4_0(w, xq),
                 GgmlType::Q4_1 => dot_q4_1(w, xq),
+                GgmlType::Q5_0 => dot_q5_0(w, xq),
                 GgmlType::Q8_0 => dot_q8_0(w, xq),
+                GgmlType::Q2_0 => dot_q2_0(w, xq),
+                GgmlType::Q3K => dot_q3k(w, xq),
+                GgmlType::IQ4NL => dot_iq4nl(w, xq),
+                GgmlType::IQ4XS => dot_iq4xs(w, xq),
                 GgmlType::Q4K => dot_q4k(w, xq),
                 GgmlType::Q5K => dot_q5k(w, xq),
                 GgmlType::Q6K => dot_q6k(w, xq),
@@ -541,7 +611,10 @@ macro_rules! quant_dots {
     )*};
 }
 
-quant_dots!(dot_q4_0, dot_q4_1, dot_q8_0, dot_q4k, dot_q5k, dot_q6k);
+quant_dots!(
+    dot_q4_0, dot_q4_1, dot_q5_0, dot_q8_0, dot_q2_0, dot_q3k, dot_q4k, dot_q5k, dot_q6k,
+    dot_iq4nl, dot_iq4xs
+);
 
 /// The dot kernels this machine runs: `neon` (with dotprod) on aarch64,
 /// `avxvnni` or `avx2` on x86-64 CPUs that have them, `scalar` otherwise
@@ -602,6 +675,96 @@ pub mod scalar {
             let d = f16_to_f32(rd16(b, 0));
             let q: Vec<i32> = b[2..34].iter().map(|&v| v as i8 as i32).collect();
             sum += d * x.d[i] * idot(&q, &x.qs[32 * i..32 * i + 32]) as f32;
+        }
+        sum
+    }
+
+    pub fn dot_q5_0(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        let mut sum = 0.0;
+        for (i, b) in w.chunks_exact(22).take(x.d.len()).enumerate() {
+            let d = f16_to_f32(rd16(b, 0));
+            let qh = u32::from_le_bytes(b[2..6].try_into().unwrap());
+            let mut q = [0i32; 32];
+            for j in 0..16 {
+                q[j] = ((b[6 + j] & 0xF) as u32 | (((qh >> j) & 1) << 4)) as i32 - 16;
+                q[j + 16] = ((b[6 + j] >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4)) as i32 - 16;
+            }
+            sum += d * x.d[i] * idot(&q, &x.qs[32 * i..32 * i + 32]) as f32;
+        }
+        sum
+    }
+
+    pub fn dot_q2_0(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        let mut sum = 0.0;
+        for (i, b) in w.chunks_exact(18).take(x.d.len() / 2).enumerate() {
+            let d = f16_to_f32(rd16(b, 0));
+            for h in 0..2 {
+                let q: Vec<i32> = (32 * h..32 * h + 32)
+                    .map(|j| ((b[2 + j / 4] >> (2 * (j % 4))) & 3) as i32 - 1)
+                    .collect();
+                let xb = 2 * i + h;
+                sum += d * x.d[xb] * idot(&q, &x.qs[32 * xb..32 * xb + 32]) as f32;
+            }
+        }
+        sum
+    }
+
+    pub fn dot_q3k(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        let mut sum = 0.0;
+        for (i, b) in w.chunks_exact(110).take(x.d.len() / 8).enumerate() {
+            let (hm, qs) = (&b[0..32], &b[32..96]);
+            let d = f16_to_f32(rd16(b, 108));
+            let sc = q3k_scales(&b[96..108]);
+            for g in 0..8 {
+                // group g of 32: bits 2 * (g % 4) of the bytes of half g / 4
+                let (n, shift) = (g / 4, 2 * (g % 4));
+                let q: Vec<i32> = (0..32)
+                    .map(|l| {
+                        let v = ((qs[32 * n + l] >> shift) & 3) as i32;
+                        v - if hm[l] & (1 << g) != 0 { 0 } else { 4 }
+                    })
+                    .collect();
+                let xb = 8 * i + g;
+                let xq = &x.qs[32 * xb..32 * xb + 32];
+                let isum = sc[2 * g] as i32 * idot(&q[..16], &xq[..16])
+                    + sc[2 * g + 1] as i32 * idot(&q[16..], &xq[16..]);
+                sum += d * x.d[xb] * isum as f32;
+            }
+        }
+        sum
+    }
+
+    pub fn dot_iq4nl(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        let mut sum = 0.0;
+        for (i, b) in w.chunks_exact(18).take(x.d.len()).enumerate() {
+            let d = f16_to_f32(rd16(b, 0));
+            let mut q = [0i32; 32];
+            for j in 0..16 {
+                q[j] = KVALUES_IQ4NL[(b[2 + j] & 0xF) as usize] as i32;
+                q[j + 16] = KVALUES_IQ4NL[(b[2 + j] >> 4) as usize] as i32;
+            }
+            sum += d * x.d[i] * idot(&q, &x.qs[32 * i..32 * i + 32]) as f32;
+        }
+        sum
+    }
+
+    pub fn dot_iq4xs(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        let mut sum = 0.0;
+        for (i, b) in w.chunks_exact(136).take(x.d.len() / 8).enumerate() {
+            let d = f16_to_f32(rd16(b, 0));
+            for ib in 0..8 {
+                let qs = &b[8 + 16 * ib..];
+                let mut q = [0i32; 32];
+                for j in 0..16 {
+                    q[j] = KVALUES_IQ4NL[(qs[j] & 0xF) as usize] as i32;
+                    q[j + 16] = KVALUES_IQ4NL[(qs[j] >> 4) as usize] as i32;
+                }
+                let xb = 8 * i + ib;
+                sum += d
+                    * iq4xs_scale(b, ib) as f32
+                    * x.d[xb]
+                    * idot(&q, &x.qs[32 * xb..32 * xb + 32]) as f32;
+            }
         }
         sum
     }
@@ -688,7 +851,7 @@ pub mod scalar {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{Q8Slice, f16_to_f32, rd16, scale_min_k4};
+    use super::{KVALUES_IQ4NL, Q8Slice, f16_to_f32, iq4xs_scale, q3k_scales, rd16, scale_min_k4};
     use core::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
@@ -890,6 +1053,183 @@ mod neon {
     }
 
     #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q5_0(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        unsafe {
+            let nb = x.d.len();
+            assert!(w.len() >= 22 * nb && x.qs.len() >= 32 * nb);
+            // bit k of byte lane l: the high bit of element 8 * (l / 8) + k
+            let bits =
+                vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+            let b16 = vdupq_n_u8(0x10);
+            let s16 = vdupq_n_s8(16);
+            let mut acc = vdupq_n_f32(0.0);
+            for i in 0..nb {
+                let b = w.as_ptr().add(22 * i);
+                let qh = (b.add(2) as *const u32).read_unaligned();
+                let spread = |h: u32| {
+                    let lo = vdup_n_u8(h as u8);
+                    let hi = vdup_n_u8((h >> 8) as u8);
+                    vandq_u8(vtstq_u8(vcombine_u8(lo, hi), bits), b16)
+                };
+                let (lo, hi) = q4_nibbles(b.add(6));
+                let lo = vsubq_s8(vorrq_s8(lo, vreinterpretq_s8_u8(spread(qh))), s16);
+                let hi = vsubq_s8(vorrq_s8(hi, vreinterpretq_s8_u8(spread(qh >> 16))), s16);
+                let p = dot32(vdupq_n_s32(0), lo, hi, x.qs.as_ptr().add(32 * i));
+                acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), f16_to_f32(rd16p(b)) * x.d[i]);
+            }
+            vaddvq_f32(acc)
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q2_0(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        unsafe {
+            let nb = x.d.len() / 2;
+            assert!(w.len() >= 18 * nb && x.qs.len() >= 64 * nb);
+            let m3 = vdupq_n_u8(3);
+            let one = vdupq_n_s8(1);
+            let mut acc = vdupq_n_f32(0.0);
+            for i in 0..nb {
+                let b = w.as_ptr().add(18 * i);
+                let v = vld1q_u8(b.add(2));
+                // lane k of v<s> is element 4k + s
+                let v0 = vandq_u8(v, m3);
+                let v1 = vandq_u8(vshrq_n_u8::<2>(v), m3);
+                let v2 = vandq_u8(vshrq_n_u8::<4>(v), m3);
+                let v3 = vshrq_n_u8::<6>(v);
+                let (a_lo, a_hi) = (vzip1q_u8(v0, v1), vzip2q_u8(v0, v1));
+                let (c_lo, c_hi) = (vzip1q_u8(v2, v3), vzip2q_u8(v2, v3));
+                let e = |a: uint8x16_t, c: uint8x16_t, second: bool| {
+                    let (a, c) = (vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(c));
+                    let z = if second {
+                        vzip2q_u16(a, c)
+                    } else {
+                        vzip1q_u16(a, c)
+                    };
+                    vsubq_s8(vreinterpretq_s8_u16(z), one)
+                };
+                let xq = x.qs.as_ptr().add(64 * i);
+                let p0 = dot32(
+                    vdupq_n_s32(0),
+                    e(a_lo, c_lo, false),
+                    e(a_lo, c_lo, true),
+                    xq,
+                );
+                let p1 = dot32(
+                    vdupq_n_s32(0),
+                    e(a_hi, c_hi, false),
+                    e(a_hi, c_hi, true),
+                    xq.add(32),
+                );
+                let d = f16_to_f32(rd16p(b));
+                acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p0), d * x.d[2 * i]);
+                acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p1), d * x.d[2 * i + 1]);
+            }
+            vaddvq_f32(acc)
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q3k(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        unsafe {
+            let nsb = x.d.len() / 8;
+            assert!(w.len() >= 110 * nsb && x.qs.len() >= 256 * nsb);
+            let m3 = vdupq_n_u8(3);
+            let four = vdupq_n_u8(4);
+            let mut acc = vdupq_n_f32(0.0);
+            for i in 0..nsb {
+                let b = w.as_ptr().add(110 * i);
+                let d = f16_to_f32(rd16p(b.add(108)));
+                let sc = q3k_scales(core::slice::from_raw_parts(b.add(96), 12));
+                let hm = [vld1q_u8(b), vld1q_u8(b.add(16))];
+                let qs = [
+                    vld1q_u8(b.add(32)),
+                    vld1q_u8(b.add(48)),
+                    vld1q_u8(b.add(64)),
+                    vld1q_u8(b.add(80)),
+                ];
+                let xq = x.qs.as_ptr().add(256 * i);
+                for g in 0..8 {
+                    let n = g / 4;
+                    let mask = vdupq_n_u8(1 << g);
+                    let q = |h: usize| {
+                        let raw = match g % 4 {
+                            0 => qs[2 * n + h],
+                            1 => vshrq_n_u8::<2>(qs[2 * n + h]),
+                            2 => vshrq_n_u8::<4>(qs[2 * n + h]),
+                            _ => vshrq_n_u8::<6>(qs[2 * n + h]),
+                        };
+                        let set = vandq_u8(vtstq_u8(hm[h], mask), four);
+                        // v - 4 when the high bit is clear, v when set
+                        vsubq_s8(
+                            vreinterpretq_s8_u8(vaddq_u8(vandq_u8(raw, m3), set)),
+                            vreinterpretq_s8_u8(four),
+                        )
+                    };
+                    let p0 = vdotq_s32(vdupq_n_s32(0), q(0), vld1q_s8(xq.add(32 * g)));
+                    let p1 = vdotq_s32(vdupq_n_s32(0), q(1), vld1q_s8(xq.add(32 * g + 16)));
+                    let p =
+                        vmlaq_n_s32(vmulq_n_s32(p0, sc[2 * g] as i32), p1, sc[2 * g + 1] as i32);
+                    acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), d * x.d[8 * i + g]);
+                }
+            }
+            vaddvq_f32(acc)
+        }
+    }
+
+    /// The 32 values of 16 iq4 nibble bytes: elements 0..16 and 16..32
+    #[inline(always)]
+    unsafe fn iq4_values(tbl: int8x16_t, qs: *const u8) -> (int8x16_t, int8x16_t) {
+        unsafe {
+            let v = vld1q_u8(qs);
+            (
+                vqtbl1q_s8(tbl, vandq_u8(v, vdupq_n_u8(0x0F))),
+                vqtbl1q_s8(tbl, vshrq_n_u8::<4>(v)),
+            )
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_iq4nl(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        unsafe {
+            let nb = x.d.len();
+            assert!(w.len() >= 18 * nb && x.qs.len() >= 32 * nb);
+            let tbl = vld1q_s8(KVALUES_IQ4NL.as_ptr());
+            let mut acc = vdupq_n_f32(0.0);
+            for i in 0..nb {
+                let b = w.as_ptr().add(18 * i);
+                let (lo, hi) = iq4_values(tbl, b.add(2));
+                let p = dot32(vdupq_n_s32(0), lo, hi, x.qs.as_ptr().add(32 * i));
+                acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), f16_to_f32(rd16p(b)) * x.d[i]);
+            }
+            vaddvq_f32(acc)
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_iq4xs(w: &[u8], x: Q8Slice<'_>) -> f32 {
+        unsafe {
+            let nsb = x.d.len() / 8;
+            assert!(w.len() >= 136 * nsb && x.qs.len() >= 256 * nsb);
+            let tbl = vld1q_s8(KVALUES_IQ4NL.as_ptr());
+            let mut acc = vdupq_n_f32(0.0);
+            for i in 0..nsb {
+                let blk = &w[136 * i..136 * i + 136];
+                let b = blk.as_ptr();
+                let d = f16_to_f32(rd16p(b));
+                let xq = x.qs.as_ptr().add(256 * i);
+                for ib in 0..8 {
+                    let (lo, hi) = iq4_values(tbl, b.add(8 + 16 * ib));
+                    let p = dot32(vdupq_n_s32(0), lo, hi, xq.add(32 * ib));
+                    let dl = d * iq4xs_scale(blk, ib) as f32;
+                    acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), dl * x.d[8 * i + ib]);
+                }
+            }
+            vaddvq_f32(acc)
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_q4k(w: &[u8], x: Q8Slice<'_>) -> f32 {
         unsafe {
             let nsb = x.d.len() / 8;
@@ -1042,7 +1382,7 @@ mod neon {
 /// results are bit for bit those of the AVX2 ones.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{Q8Slice, scale_min_k4};
+    use super::{KVALUES_IQ4NL, Q8Slice, iq4xs_scale, q3k_scales, scale_min_k4};
     use core::arch::x86_64::*;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1382,6 +1722,203 @@ mod x86 {
                 }
 
                 #[target_feature(enable = $feat)]
+                pub unsafe fn dot_q5_0(w: &[u8], x: Q8Slice<'_>) -> f32 {
+                    unsafe {
+                        let nb = x.d.len();
+                        assert!(w.len() >= 22 * nb && x.qs.len() >= 32 * nb);
+                        let (wp, xq) = (w.as_ptr(), x.qs.as_ptr());
+                        // byte j: 0xFF when bit j of qh is set (ggml's bytes_from_bits_32)
+                        let shuf = _mm256_set_epi64x(
+                            0x0303030303030303,
+                            0x0202020202020202,
+                            0x0101010101010101,
+                            0,
+                        );
+                        let bitm = _mm256_set1_epi64x(0x7fbfdfeff7fbfdfe);
+                        let b16 = _mm256_set1_epi8(0x10);
+                        let s16 = _mm256_set1_epi8(16);
+                        let mut acc = [_mm256_setzero_ps(); 2];
+                        for i in 0..nb {
+                            let b = wp.add(22 * i);
+                            let qh = (b.add(2) as *const i32).read_unaligned();
+                            let bits = _mm256_or_si256(
+                                _mm256_shuffle_epi8(_mm256_set1_epi32(qh), shuf),
+                                bitm,
+                            );
+                            let high = _mm256_and_si256(
+                                _mm256_cmpeq_epi8(bits, _mm256_set1_epi64x(-1)),
+                                b16,
+                            );
+                            let q =
+                                _mm256_sub_epi8(_mm256_or_si256(q4_nibbles(b.add(6)), high), s16);
+                            acc[i & 1] = fma_i32(
+                                acc[i & 1],
+                                dot_i8_i8(q, loadx(xq.add(32 * i))),
+                                f16(b) * x.d[i],
+                            );
+                        }
+                        hsum(_mm256_add_ps(acc[0], acc[1]))
+                    }
+                }
+
+                #[target_feature(enable = $feat)]
+                pub unsafe fn dot_q2_0(w: &[u8], x: Q8Slice<'_>) -> f32 {
+                    unsafe {
+                        let nb = x.d.len() / 2;
+                        assert!(w.len() >= 18 * nb && x.qs.len() >= 64 * nb && x.s.len() >= 2 * nb);
+                        let (wp, xq) = (w.as_ptr(), x.qs.as_ptr());
+                        let m3 = _mm_set1_epi8(3);
+                        let mut acc = [_mm256_setzero_ps(); 2];
+                        let mut corr = 0.0f32;
+                        for i in 0..nb {
+                            let b = wp.add(18 * i);
+                            let v = _mm_loadu_si128(b.add(2) as *const __m128i);
+                            // byte k of v<s> is element 4k + s, as 0..3 (the -1 is folded into x.s)
+                            let v0 = _mm_and_si128(v, m3);
+                            let v1 = _mm_and_si128(_mm_srli_epi16::<2>(v), m3);
+                            let v2 = _mm_and_si128(_mm_srli_epi16::<4>(v), m3);
+                            let v3 = _mm_and_si128(_mm_srli_epi16::<6>(v), m3);
+                            let (a_lo, a_hi) =
+                                (_mm_unpacklo_epi8(v0, v1), _mm_unpackhi_epi8(v0, v1));
+                            let (c_lo, c_hi) =
+                                (_mm_unpacklo_epi8(v2, v3), _mm_unpackhi_epi8(v2, v3));
+                            let q0 = _mm256_set_m128i(
+                                _mm_unpackhi_epi16(a_lo, c_lo),
+                                _mm_unpacklo_epi16(a_lo, c_lo),
+                            );
+                            let q1 = _mm256_set_m128i(
+                                _mm_unpackhi_epi16(a_hi, c_hi),
+                                _mm_unpacklo_epi16(a_hi, c_hi),
+                            );
+                            let d = f16(b);
+                            acc[0] = fma_i32(
+                                acc[0],
+                                dot_u8_i8(q0, loadx(xq.add(64 * i))),
+                                d * x.d[2 * i],
+                            );
+                            acc[1] = fma_i32(
+                                acc[1],
+                                dot_u8_i8(q1, loadx(xq.add(64 * i + 32))),
+                                d * x.d[2 * i + 1],
+                            );
+                            corr += d * (x.s[2 * i] + x.s[2 * i + 1]);
+                        }
+                        hsum(_mm256_add_ps(acc[0], acc[1])) - corr
+                    }
+                }
+
+                #[target_feature(enable = $feat)]
+                pub unsafe fn dot_q3k(w: &[u8], x: Q8Slice<'_>) -> f32 {
+                    unsafe {
+                        let nsb = x.d.len() / 8;
+                        assert!(w.len() >= 110 * nsb && x.qs.len() >= 256 * nsb);
+                        let m3 = _mm256_set1_epi8(3);
+                        let four = _mm256_set1_epi8(4);
+                        let mut acc = [_mm256_setzero_ps(); 2];
+                        for i in 0..nsb {
+                            let b = w.as_ptr().add(110 * i);
+                            let d = f16(b.add(108));
+                            let sc = q3k_scales(core::slice::from_raw_parts(b.add(96), 12));
+                            let hm = load(b);
+                            let xq = x.qs.as_ptr().add(256 * i);
+                            for g in 0..8 {
+                                let qs = load(b.add(32 + 32 * (g / 4)));
+                                let raw = match g % 4 {
+                                    0 => qs,
+                                    1 => _mm256_srli_epi16::<2>(qs),
+                                    2 => _mm256_srli_epi16::<4>(qs),
+                                    _ => _mm256_srli_epi16::<6>(qs),
+                                };
+                                let m = _mm256_set1_epi8((1u8 << g) as i8);
+                                let set = _mm256_and_si256(
+                                    _mm256_cmpeq_epi8(_mm256_and_si256(hm, m), m),
+                                    four,
+                                );
+                                // 0..8, the -4 is subtracted below
+                                let q = _mm256_add_epi8(_mm256_and_si256(raw, m3), set);
+                                let xv = loadx(xq.add(32 * g));
+                                let p = _mm256_sub_epi16(
+                                    _mm256_maddubs_epi16(q, xv),
+                                    _mm256_maddubs_epi16(four, xv),
+                                );
+                                let scl = _mm256_set_m128i(
+                                    _mm_set1_epi16(sc[2 * g + 1] as i16),
+                                    _mm_set1_epi16(sc[2 * g] as i16),
+                                );
+                                acc[g & 1] = fma_i32(
+                                    acc[g & 1],
+                                    _mm256_madd_epi16(p, scl),
+                                    d * x.d[8 * i + g],
+                                );
+                            }
+                        }
+                        hsum(_mm256_add_ps(acc[0], acc[1]))
+                    }
+                }
+
+                /// The 32 values of 16 iq4 nibble bytes, elements 0..16 then 16..32
+                #[inline]
+                #[target_feature(enable = $feat)]
+                unsafe fn iq4_values(tbl: __m256i, p: *const u8) -> __m256i {
+                    unsafe { _mm256_shuffle_epi8(tbl, q4_nibbles(p)) }
+                }
+
+                #[inline]
+                #[target_feature(enable = $feat)]
+                unsafe fn iq4_table() -> __m256i {
+                    unsafe {
+                        let t = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+                        _mm256_set_m128i(t, t)
+                    }
+                }
+
+                #[target_feature(enable = $feat)]
+                pub unsafe fn dot_iq4nl(w: &[u8], x: Q8Slice<'_>) -> f32 {
+                    unsafe {
+                        let nb = x.d.len();
+                        assert!(w.len() >= 18 * nb && x.qs.len() >= 32 * nb);
+                        let (wp, xq) = (w.as_ptr(), x.qs.as_ptr());
+                        let tbl = iq4_table();
+                        let mut acc = [_mm256_setzero_ps(); 2];
+                        for i in 0..nb {
+                            let b = wp.add(18 * i);
+                            let q = iq4_values(tbl, b.add(2));
+                            acc[i & 1] = fma_i32(
+                                acc[i & 1],
+                                dot_i8_i8(q, loadx(xq.add(32 * i))),
+                                f16(b) * x.d[i],
+                            );
+                        }
+                        hsum(_mm256_add_ps(acc[0], acc[1]))
+                    }
+                }
+
+                #[target_feature(enable = $feat)]
+                pub unsafe fn dot_iq4xs(w: &[u8], x: Q8Slice<'_>) -> f32 {
+                    unsafe {
+                        let nsb = x.d.len() / 8;
+                        assert!(w.len() >= 136 * nsb && x.qs.len() >= 256 * nsb);
+                        let tbl = iq4_table();
+                        let mut acc = [_mm256_setzero_ps(); 2];
+                        for i in 0..nsb {
+                            let blk = &w[136 * i..136 * i + 136];
+                            let b = blk.as_ptr();
+                            let d = f16(b);
+                            let xq = x.qs.as_ptr().add(256 * i);
+                            for ib in 0..8 {
+                                let q = iq4_values(tbl, b.add(8 + 16 * ib));
+                                acc[ib & 1] = fma_i32(
+                                    acc[ib & 1],
+                                    dot_i8_i8(q, loadx(xq.add(32 * ib))),
+                                    d * iq4xs_scale(blk, ib) as f32 * x.d[8 * i + ib],
+                                );
+                            }
+                        }
+                        hsum(_mm256_add_ps(acc[0], acc[1]))
+                    }
+                }
+
+                #[target_feature(enable = $feat)]
                 pub unsafe fn dot_q4k(w: &[u8], x: Q8Slice<'_>) -> f32 {
                     unsafe {
                         let nsb = x.d.len() / 8;
@@ -1588,10 +2125,15 @@ mod tests {
                 .collect()
         });
         let xqs: Vec<Q8Act> = xs.iter().map(|x| Q8Act::quantize(x)).collect();
-        let pairs: [(GgmlType, Kernel, Kernel); 6] = [
+        let pairs: [(GgmlType, Kernel, Kernel); 11] = [
             (GgmlType::Q4_0, avx2::dot_q4_0, vnni::dot_q4_0),
             (GgmlType::Q4_1, avx2::dot_q4_1, vnni::dot_q4_1),
+            (GgmlType::Q5_0, avx2::dot_q5_0, vnni::dot_q5_0),
             (GgmlType::Q8_0, avx2::dot_q8_0, vnni::dot_q8_0),
+            (GgmlType::Q2_0, avx2::dot_q2_0, vnni::dot_q2_0),
+            (GgmlType::Q3K, avx2::dot_q3k, vnni::dot_q3k),
+            (GgmlType::IQ4NL, avx2::dot_iq4nl, vnni::dot_iq4nl),
+            (GgmlType::IQ4XS, avx2::dot_iq4xs, vnni::dot_iq4xs),
             (GgmlType::Q4K, avx2::dot_q4k, vnni::dot_q4k),
             (GgmlType::Q5K, avx2::dot_q5k, vnni::dot_q5k),
             (GgmlType::Q6K, avx2::dot_q6k, vnni::dot_q6k),
@@ -1632,7 +2174,13 @@ mod tests {
         let neg = 0xAE66u16.to_le_bytes(); // ~-0.1
         for blk in b.chunks_exact_mut(bs) {
             match ty {
-                GgmlType::Q4_0 | GgmlType::Q8_0 => blk[0..2].copy_from_slice(&half),
+                GgmlType::Q4_0
+                | GgmlType::Q8_0
+                | GgmlType::Q5_0
+                | GgmlType::Q2_0
+                | GgmlType::IQ4NL
+                | GgmlType::IQ4XS => blk[0..2].copy_from_slice(&half),
+                GgmlType::Q3K => blk[108..110].copy_from_slice(&half),
                 GgmlType::Q4_1 => {
                     blk[0..2].copy_from_slice(&half);
                     blk[2..4].copy_from_slice(&neg);
@@ -1661,10 +2209,15 @@ mod tests {
         for ty in [
             GgmlType::Q4_0,
             GgmlType::Q4_1,
+            GgmlType::Q5_0,
             GgmlType::Q8_0,
+            GgmlType::Q2_0,
+            GgmlType::Q3K,
             GgmlType::Q4K,
             GgmlType::Q5K,
             GgmlType::Q6K,
+            GgmlType::IQ4NL,
+            GgmlType::IQ4XS,
         ] {
             let w = rand_row(ty, n, &mut seed);
             let mut wd = vec![0.0; n];
@@ -1679,7 +2232,12 @@ mod tests {
             let sc = match ty {
                 GgmlType::Q4_0 => scalar::dot_q4_0(&w, xq.slice(0, n)),
                 GgmlType::Q4_1 => scalar::dot_q4_1(&w, xq.slice(0, n)),
+                GgmlType::Q5_0 => scalar::dot_q5_0(&w, xq.slice(0, n)),
                 GgmlType::Q8_0 => scalar::dot_q8_0(&w, xq.slice(0, n)),
+                GgmlType::Q2_0 => scalar::dot_q2_0(&w, xq.slice(0, n)),
+                GgmlType::Q3K => scalar::dot_q3k(&w, xq.slice(0, n)),
+                GgmlType::IQ4NL => scalar::dot_iq4nl(&w, xq.slice(0, n)),
+                GgmlType::IQ4XS => scalar::dot_iq4xs(&w, xq.slice(0, n)),
                 GgmlType::Q4K => scalar::dot_q4k(&w, xq.slice(0, n)),
                 GgmlType::Q5K => scalar::dot_q5k(&w, xq.slice(0, n)),
                 GgmlType::Q6K => scalar::dot_q6k(&w, xq.slice(0, n)),

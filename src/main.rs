@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use biv::chat::{Chat, ChatOptions, Event, ReasoningEffort, TurnStats};
+use biv::control::{ControlMode, ControlVector};
 use biv::engine::Engine;
 use biv::gguf::Gguf;
 use biv::model::Model;
@@ -53,6 +54,17 @@ usage: biv [options]
       --presence-penalty <f>  [default: 0]
       --repeat-penalty <f>  [default: 1]
       --seed <n>            [default: random]
+      --control-vector <file>[:<scale>]
+                            steer the residual stream with a control vector
+                            GGUF (its direction.<layer> tensors, times the
+                            scale [default: 1]); repeat to sum several. CPU and
+                            Metal, not Inkling-2
+      --control-vector-mode <add|project>
+                            add the directions d (llama.cpp's control vectors),
+                            or project: h -= |d| (h.v) v, v = d/|d| (removes
+                            the component along v at scale 1) [default: add]
+      --control-vector-layer-range <first> <last>
+                            the steered layers [default: 1 to the last]
   -h, --help
 
 fingerprint prints, as key=value lines, what should decide the generated text
@@ -85,6 +97,10 @@ struct Args {
     presence_penalty: f32,
     repeat_penalty: f32,
     seed: u64,
+    /// `--control-vector` files and their scales
+    cvec_files: Vec<(String, f32)>,
+    cvec_mode: ControlMode,
+    cvec_range: Option<(usize, usize)>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -103,6 +119,9 @@ fn parse_args() -> Result<Args, String> {
         presence_penalty: 0.0,
         repeat_penalty: 1.0,
         seed: 0,
+        cvec_files: Vec::new(),
+        cvec_mode: ControlMode::Add,
+        cvec_range: None,
     };
     let mut it = std::env::args().skip(1).peekable();
     if it.next_if(|a| a == "fingerprint").is_some() {
@@ -141,6 +160,33 @@ fn parse_args() -> Result<Args, String> {
             "--presence-penalty" => a.presence_penalty = num(&flag, val()?)?,
             "--repeat-penalty" => a.repeat_penalty = num(&flag, val()?)?,
             "--seed" => a.seed = num(&flag, val()?)?,
+            "--control-vector" => {
+                let v = val()?;
+                // the last colon splits, when what follows is a number: a
+                // Windows drive (C:\...) stays in the path
+                let file = match v.rsplit_once(':') {
+                    Some((f, sc)) if !f.is_empty() && sc.parse::<f32>().is_ok() => {
+                        (f.to_string(), num(&flag, sc.to_string())?)
+                    }
+                    _ => (v, 1.0),
+                };
+                a.cvec_files.push(file);
+            }
+            "--control-vector-mode" => {
+                a.cvec_mode = match val()?.as_str() {
+                    "add" => ControlMode::Add,
+                    "project" => ControlMode::Project,
+                    v => return Err(format!("{flag}: add or project, got '{v}'")),
+                }
+            }
+            "--control-vector-layer-range" => {
+                let first = num(&flag, val()?)?;
+                let last = num(&flag, val()?)?;
+                if first > last {
+                    return Err(format!("{flag}: {first} > {last}"));
+                }
+                a.cvec_range = Some((first, last));
+            }
             "--check" if a.fingerprint.is_some() => a.fingerprint = Some(Some(val()?)),
             "--exact" if a.bench.is_some() => a.bench = Some(true),
             "-h" | "--help" => {
@@ -358,7 +404,34 @@ fn run() -> Result<(), Box<dyn Error>> {
     let t0 = Instant::now();
     let gguf = biv_cli::open_gguf(&path)?;
     let tok = Tokenizer::from_gguf(&gguf)?;
-    let model = Model::load(&gguf)?;
+    let mut model = Model::load(&gguf)?;
+    if !args.cvec_files.is_empty() {
+        let files = args
+            .cvec_files
+            .iter()
+            .map(|(f, s)| Ok((biv_cli::open_gguf(f).map_err(|e| format!("{f}: {e}"))?, *s)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let refs: Vec<_> = files.iter().map(|(g, s)| (g, *s)).collect();
+        let cv = ControlVector::from_ggufs(
+            &refs,
+            model.cfg.n_layer,
+            model.cfg.n_embd,
+            args.cvec_mode,
+            args.cvec_range,
+        )?;
+        eprintln!(
+            "control vector: {}, layers {}..={} ({} steered)",
+            match cv.mode {
+                ControlMode::Add => "add",
+                ControlMode::Project => "project",
+            },
+            cv.first,
+            cv.last,
+            cv.steered()
+        );
+        model.set_control_vector(Some(cv))?;
+    }
+    let model = model;
     let engine = make_engine(&model, &gguf, args.cpu, &args.opts)?;
     let name = gguf
         .metadata

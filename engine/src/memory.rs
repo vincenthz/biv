@@ -10,7 +10,7 @@
 
 use crate::Error;
 use crate::gguf::{Gguf, tensor};
-use crate::model::{Config, DRAFT_CAP, InklingConfig};
+use crate::model::{Config, DRAFT_CAP, InklingConfig, Qwen4ExpConfig};
 use crate::prelude::*;
 
 /// The memory of a model, without its sessions
@@ -56,6 +56,9 @@ impl ModelMemory {
 fn params(c: &Config, has_mtp: bool) -> usize {
     if let Some(ink) = &c.inkling {
         return inkling_params(c, ink);
+    }
+    if let Some(q) = &c.qwen4exp {
+        return crate::model::qwen4exp::params(c, q);
     }
     let e = c.n_embd;
     let sinks = if c.attn_sinks { c.n_head } else { 0 };
@@ -219,6 +222,9 @@ impl Shape<'_> {
         if let Some(ink) = &self.cfg.inkling {
             return self.inkling_cpu_session(ink, context, draft, batch);
         }
+        if let Some(q) = &self.cfg.qwen4exp {
+            return self.qwen4exp_cpu_session(q, context, draft, batch);
+        }
         let c = self.cfg;
         let (e, kv_dim) = (c.n_embd, self.kv_dim());
         let mtp = draft > 0 && self.has_mtp;
@@ -328,6 +334,67 @@ impl Shape<'_> {
             scratch: 0,
             transient: saved + activations + logits,
             kv_per_token: full * 2 * 4 * kv_dim,
+        }
+    }
+}
+
+impl Shape<'_> {
+    /// [`Shape::cpu_session`] of `qwen4exp`: the kv caches and indexer
+    /// caches of the sparse attention layers, the delta nets' states, the
+    /// n-gram layer's conv history and the sequence's tokens
+    fn qwen4exp_cpu_session(
+        &self,
+        q: &Qwen4ExpConfig,
+        context: usize,
+        draft: usize,
+        batch: usize,
+    ) -> SessionMemory {
+        let c = self.cfg;
+        let (e, kv_dim, hcd) = (c.n_embd, self.kv_dim(), q.hc_dim(c.n_embd));
+        let attention = self.attention_layers();
+        let qsa = q.qsa.iter().filter(|&&s| s).count();
+        let (conv, s) = self.delta_net_state();
+        let state = 4 * (conv + s);
+        let (ple_conv, ple_tokens) = match &q.ple {
+            Some(p) => (4 * p.hist() * hcd, 4),
+            None => (0, 0),
+        };
+        let idx = 4 * (context.saturating_mul(q.idx_dim) + q.pools(context) * q.idx_dim);
+
+        // a verify pass keeps the delta nets' states after each token but
+        // the last, and the n-gram layer's conv inputs
+        let saved = draft * (self.delta_net_layers() + 1) * state
+            + if draft > 0 {
+                ple_conv / q.hc.max(1) + 4 * (draft + 1) * hcd
+            } else {
+                0
+            };
+        // the streams, their normed copy, a block's input and output, and the
+        // largest block's own activations
+        let n = batch.max(draft + 1);
+        let qd = c.n_head * c.head_dim;
+        let moe = c
+            .moe
+            .as_ref()
+            .map_or(0, |m| m.n_expert + 2 * e + 2 * m.n_ff_shexp.max(m.n_ff_exp));
+        let layer = (5 * qd + 2 * kv_dim + q.idx_heads * q.idx_dim)
+            .max(3 * c.conv_dim() + 3 * c.d_inner())
+            .max(moe)
+            .max(4 * hcd);
+        let activations = 4 * n * (2 * hcd + 2 * e + layer);
+        let logits = 2 * 4 * (draft + 1) * c.n_vocab;
+
+        SessionMemory {
+            kv: attention * 2 * 4 * context.saturating_mul(kv_dim)
+                + qsa * idx
+                + ple_tokens * context,
+            recurrent: self.delta_net_layers() * state + ple_conv,
+            draft_head: 0,
+            scratch: 0,
+            transient: saved + activations + logits,
+            kv_per_token: attention * 2 * 4 * kv_dim
+                + qsa * crate::model::qwen4exp::qsa_bytes_per_token(q.idx_dim, q.kpool)
+                + ple_tokens,
         }
     }
 }

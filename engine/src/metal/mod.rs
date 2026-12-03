@@ -28,16 +28,24 @@ use crate::quant::GgmlType;
 use crate::tokenizer::TokenId;
 
 mod inkling;
+mod qwen4exp;
 
 /// Whether the engine runs the model: all but the `inkling2_loop` models
-/// whose geometry the kernels don't take
+/// whose geometry the kernels don't take, and `qwen4exp` (CPU only for now)
 pub(crate) fn supports(c: &Config) -> bool {
     c.inkling
         .as_ref()
         .is_none_or(|ink| inkling::check(c, ink).is_ok())
+        && c.qwen4exp
+            .as_ref()
+            .is_none_or(|q| qwen4exp::check(c, q).is_ok())
 }
 
-const SOURCE: &str = concat!(include_str!("kernels.metal"), include_str!("inkling.metal"));
+const SOURCE: &str = concat!(
+    include_str!("kernels.metal"),
+    include_str!("inkling.metal"),
+    include_str!("qwen4exp.metal")
+);
 
 /// Where the dispatches being encoded on this thread are, between
 /// [`MetalEngine::concurrent`] groups. The encoders are concurrent: a
@@ -81,6 +89,9 @@ const MMV_MAX_ROWS: usize = 16;
 /// Input rows and weight rows (2 simdgroups of 8) per `mmv` threadgroup
 const MMV_ROWS: usize = 8;
 const MMV_WEIGHT_ROWS: usize = 16;
+/// The multiple of 32-wide spans `mmv` takes a step (`U` in the shaders):
+/// it runs on rows of a multiple of this many weights only
+const MMV_K: usize = 128;
 /// The pairs of an expert are multiplied by `mm_id` in tiles of 32, the last
 /// one too when it has this many pairs or more; the others by `mmv_id` in
 /// tiles of 8. On an M2 Max, prefill of Qwen3.6 35B-A3B in passes of 256
@@ -104,7 +115,7 @@ const ATTN_CHUNK: usize = 32;
 const ATTN_MAX_SPLITS: usize = 64;
 /// (query heads per kv head, simdgroups per threadgroup) of the `attn_split`
 /// kernels, see the instantiations in the shaders
-const ATTN_GROUPS: &[(usize, usize)] = &[(1, 2), (2, 2), (4, 2), (6, 3), (8, 4)];
+const ATTN_GROUPS: &[(usize, usize)] = &[(1, 2), (2, 2), (4, 2), (6, 3), (8, 4), (12, 6)];
 const ATTN_HEAD_DIMS: &[usize] = &[128, 256];
 /// Batches of at least this many tokens use the `attn_flash` kernel, which is
 /// 2.2-2.4x faster from 64 tokens; with fewer query rows (decode, verify) it
@@ -296,6 +307,12 @@ kernels! {
     MvF32 => "mv_f32",
     MvF16 => "mv_f16",
     MvBf16 => "mv_bf16",
+    MvQ4K => "mv_q4_K",
+    MvQ5_0 => "mv_q5_0",
+    MvQ2_0 => "mv_q2_0",
+    MvQ3K => "mv_q3_K",
+    MvIQ4NL => "mv_iq4_nl",
+    MvIQ4XS => "mv_iq4_xs",
     MmF32 => "mm_f32",
     MmF16 => "mm_f16",
     MmBf16 => "mm_bf16",
@@ -305,6 +322,11 @@ kernels! {
     MmQ4K => "mm_q4_K",
     MmQ5K => "mm_q5_K",
     MmQ6K => "mm_q6_K",
+    MmQ5_0 => "mm_q5_0",
+    MmQ2_0 => "mm_q2_0",
+    MmQ3K => "mm_q3_K",
+    MmIQ4NL => "mm_iq4_nl",
+    MmIQ4XS => "mm_iq4_xs",
     MmvF32 => "mmv_f32",
     MmvF16 => "mmv_f16",
     MmvBf16 => "mmv_bf16",
@@ -314,6 +336,11 @@ kernels! {
     MmvQ4K => "mmv_q4_K",
     MmvQ5K => "mmv_q5_K",
     MmvQ6K => "mmv_q6_K",
+    MmvQ5_0 => "mmv_q5_0",
+    MmvQ2_0 => "mmv_q2_0",
+    MmvQ3K => "mmv_q3_K",
+    MmvIQ4NL => "mmv_iq4_nl",
+    MmvIQ4XS => "mmv_iq4_xs",
     AddInplace => "add_inplace",
     Swiglu => "swiglu",
     RmsNorm => "rms_norm",
@@ -321,6 +348,7 @@ kernels! {
     AttnReduce => "attn_reduce",
     /// split-K attention, for short batches
     AttnSplit => format!("attn_split_{hd}_{group}"),
+    AttnSelSplit => format!("attn_sel_split_{hd}_{group}"),
     AttnFlash => format!("attn_flash_{hd}"),
     /// flash attention split along the positions, for long contexts
     AttnFlashSplit => format!("attn_flash_split_{hd}"),
@@ -334,6 +362,12 @@ kernels! {
     MvIdF32 => "mv_id_f32",
     MvIdF16 => "mv_id_f16",
     MvIdBf16 => "mv_id_bf16",
+    MvIdQ4K => "mv_id_q4_K",
+    MvIdQ5_0 => "mv_id_q5_0",
+    MvIdQ2_0 => "mv_id_q2_0",
+    MvIdQ3K => "mv_id_q3_K",
+    MvIdIQ4NL => "mv_id_iq4_nl",
+    MvIdIQ4XS => "mv_id_iq4_xs",
     MmvIdF32 => "mmv_id_f32",
     MmvIdF16 => "mmv_id_f16",
     MmvIdBf16 => "mmv_id_bf16",
@@ -343,6 +377,11 @@ kernels! {
     MmvIdQ4K => "mmv_id_q4_K",
     MmvIdQ5K => "mmv_id_q5_K",
     MmvIdQ6K => "mmv_id_q6_K",
+    MmvIdQ5_0 => "mmv_id_q5_0",
+    MmvIdQ2_0 => "mmv_id_q2_0",
+    MmvIdQ3K => "mmv_id_q3_K",
+    MmvIdIQ4NL => "mmv_id_iq4_nl",
+    MmvIdIQ4XS => "mmv_id_iq4_xs",
     MmIdF32 => "mm_id_f32",
     MmIdF16 => "mm_id_f16",
     MmIdBf16 => "mm_id_bf16",
@@ -352,6 +391,11 @@ kernels! {
     MmIdQ4K => "mm_id_q4_K",
     MmIdQ5K => "mm_id_q5_K",
     MmIdQ6K => "mm_id_q6_K",
+    MmIdQ5_0 => "mm_id_q5_0",
+    MmIdQ2_0 => "mm_id_q2_0",
+    MmIdQ3K => "mm_id_q3_K",
+    MmIdIQ4NL => "mm_id_iq4_nl",
+    MmIdIQ4XS => "mm_id_iq4_xs",
     MoeRoute => "moe_route",
     MoeRank => "moe_rank",
     MoeSort => "moe_sort",
@@ -381,6 +425,23 @@ kernels! {
     InkCtrlNorm => "ink_ctrl_norm",
     InkConvPar => "ink_conv_par",
     InkConvState => "ink_conv_state",
+    // qwen4exp, see `qwen4exp.rs`
+    HcNorm => "hc_norm",
+    HcSilu => "hc_silu",
+    HcMix => "hc_mix",
+    HcCombine => "hc_combine",
+    HcDown => "hc_down",
+    HcUpMix => "hc_up_mix",
+    CvecApply => "cvec_apply",
+    PleGate => "ple_gate",
+    PleConv => "ple_conv",
+    QsaPool => "qsa_pool",
+    QsaQuery => "qsa_query",
+    QsaScore => "qsa_score",
+    QsaSelect => "qsa_select",
+    AttnSel => "attn_sel",
+    RmsNormSig => "rms_norm_sig",
+    FillZero => "fill_zero",
 }
 
 /// The pipeline of every [`Kernel`], indexed by it
@@ -405,6 +466,12 @@ fn mv_kernel(ty: GgmlType) -> Option<(Kernel, usize, usize)> {
         GgmlType::F32 => (Kernel::MvF32, 4, 128),
         GgmlType::F16 => (Kernel::MvF16, 4, 128),
         GgmlType::BF16 => (Kernel::MvBf16, 4, 128),
+        GgmlType::Q4K => (Kernel::MvQ4K, 2, 128),
+        GgmlType::Q5_0 => (Kernel::MvQ5_0, 2, 128),
+        GgmlType::Q2_0 => (Kernel::MvQ2_0, 16, 128),
+        GgmlType::Q3K => (Kernel::MvQ3K, 2, 128),
+        GgmlType::IQ4NL => (Kernel::MvIQ4NL, 2, 128),
+        GgmlType::IQ4XS => (Kernel::MvIQ4XS, 2, 128),
         _ => return None,
     })
 }
@@ -422,6 +489,12 @@ fn mv_id_kernel(ty: GgmlType) -> Option<(Kernel, usize, usize)> {
         GgmlType::F32 => Kernel::MvIdF32,
         GgmlType::F16 => Kernel::MvIdF16,
         GgmlType::BF16 => Kernel::MvIdBf16,
+        GgmlType::Q4K => Kernel::MvIdQ4K,
+        GgmlType::Q5_0 => Kernel::MvIdQ5_0,
+        GgmlType::Q2_0 => Kernel::MvIdQ2_0,
+        GgmlType::Q3K => Kernel::MvIdQ3K,
+        GgmlType::IQ4NL => Kernel::MvIdIQ4NL,
+        GgmlType::IQ4XS => Kernel::MvIdIQ4XS,
         _ => return None,
     };
     Some((k, rows, threads))
@@ -439,6 +512,11 @@ fn mmv_kernel(ty: GgmlType) -> Option<Kernel> {
         GgmlType::Q4K => Kernel::MmvQ4K,
         GgmlType::Q5K => Kernel::MmvQ5K,
         GgmlType::Q6K => Kernel::MmvQ6K,
+        GgmlType::Q5_0 => Kernel::MmvQ5_0,
+        GgmlType::Q2_0 => Kernel::MmvQ2_0,
+        GgmlType::Q3K => Kernel::MmvQ3K,
+        GgmlType::IQ4NL => Kernel::MmvIQ4NL,
+        GgmlType::IQ4XS => Kernel::MmvIQ4XS,
         _ => return None,
     })
 }
@@ -455,6 +533,11 @@ fn mmv_id_kernel(ty: GgmlType) -> Option<Kernel> {
         GgmlType::Q4K => Kernel::MmvIdQ4K,
         GgmlType::Q5K => Kernel::MmvIdQ5K,
         GgmlType::Q6K => Kernel::MmvIdQ6K,
+        GgmlType::Q5_0 => Kernel::MmvIdQ5_0,
+        GgmlType::Q2_0 => Kernel::MmvIdQ2_0,
+        GgmlType::Q3K => Kernel::MmvIdQ3K,
+        GgmlType::IQ4NL => Kernel::MmvIdIQ4NL,
+        GgmlType::IQ4XS => Kernel::MmvIdIQ4XS,
         _ => return None,
     })
 }
@@ -472,6 +555,11 @@ fn mm_id_kernel(ty: GgmlType) -> Option<Kernel> {
         GgmlType::Q4K => Kernel::MmIdQ4K,
         GgmlType::Q5K => Kernel::MmIdQ5K,
         GgmlType::Q6K => Kernel::MmIdQ6K,
+        GgmlType::Q5_0 => Kernel::MmIdQ5_0,
+        GgmlType::Q2_0 => Kernel::MmIdQ2_0,
+        GgmlType::Q3K => Kernel::MmIdQ3K,
+        GgmlType::IQ4NL => Kernel::MmIdIQ4NL,
+        GgmlType::IQ4XS => Kernel::MmIdIQ4XS,
         _ => return None,
     })
 }
@@ -487,6 +575,11 @@ fn mm_kernel(ty: GgmlType) -> Option<Kernel> {
         GgmlType::Q4K => Kernel::MmQ4K,
         GgmlType::Q5K => Kernel::MmQ5K,
         GgmlType::Q6K => Kernel::MmQ6K,
+        GgmlType::Q5_0 => Kernel::MmQ5_0,
+        GgmlType::Q2_0 => Kernel::MmQ2_0,
+        GgmlType::Q3K => Kernel::MmQ3K,
+        GgmlType::IQ4NL => Kernel::MmIQ4NL,
+        GgmlType::IQ4XS => Kernel::MmIQ4XS,
         _ => return None,
     })
 }
@@ -514,6 +607,8 @@ enum GpuMixer {
         dt_bias: Buffer,
         a: Buffer,
         norm: Buffer,
+        /// the output gate is sigmoid (`qwen4exp`), not silu
+        gate_sigmoid: bool,
     },
 }
 
@@ -576,6 +671,10 @@ pub struct MetalEngine<'m> {
     max_batch: usize,
     /// the layers of `inkling2_loop` (then `layers` is empty)
     ink: Option<inkling::GpuInkling>,
+    /// the layers of `qwen4exp` (then `layers` is empty)
+    q4: Option<qwen4exp::GpuQ4>,
+    /// the control vector steering the residual stream
+    cvec: Option<qwen4exp::GpuCvec>,
 }
 
 fn upload(device: &Device, data: &[f32]) -> Result<Buffer, Error> {
@@ -673,7 +772,16 @@ fn backend(msg: impl Into<String>) -> Error {
 }
 
 fn gpu_layer(device: &Device, l: &Layer<'_>) -> Result<GpuLayer, Error> {
-    let mixer = match &l.mixer {
+    Ok(GpuLayer {
+        attn_norm: upload(device, &l.attn_norm)?,
+        post_norm: upload(device, &l.post_norm)?,
+        mixer: gpu_mixer(device, &l.mixer)?,
+        ffn: gpu_ffn(device, &l.ffn)?,
+    })
+}
+
+fn gpu_mixer(device: &Device, mixer: &Mixer<'_>) -> Result<GpuMixer, Error> {
+    Ok(match mixer {
         Mixer::Attention(a) => GpuMixer::Attention {
             wq: wrap(device, &a.wq)?,
             wk: wrap(device, &a.wk)?,
@@ -698,41 +806,40 @@ fn gpu_layer(device: &Device, l: &Layer<'_>) -> Result<GpuLayer, Error> {
             dt_bias: upload(device, &d.dt_bias)?,
             a: upload(device, &d.a)?,
             norm: upload(device, &d.norm)?,
+            gate_sigmoid: d.gate_sigmoid,
         },
-    };
-    Ok(GpuLayer {
-        attn_norm: upload(device, &l.attn_norm)?,
-        post_norm: upload(device, &l.post_norm)?,
-        mixer,
-        ffn: match &l.ffn {
-            Ffn::Dense { gate, up, down } => GpuFfn::Dense {
-                gate: wrap(device, gate)?,
-                up: wrap(device, up)?,
-                down: wrap(device, down)?,
+    })
+}
+
+fn gpu_ffn(device: &Device, ffn: &Ffn<'_>) -> Result<GpuFfn, Error> {
+    Ok(match ffn {
+        Ffn::Dense { gate, up, down } => GpuFfn::Dense {
+            gate: wrap(device, gate)?,
+            up: wrap(device, up)?,
+            down: wrap(device, down)?,
+        },
+        Ffn::Moe(m) => GpuFfn::Moe(Box::new(GpuMoe {
+            router: wrap(device, &m.router)?,
+            bias: match &m.bias {
+                Some(b) => Some(upload(device, b)?),
+                None => None,
             },
-            Ffn::Moe(m) => GpuFfn::Moe(Box::new(GpuMoe {
-                router: wrap(device, &m.router)?,
-                bias: match &m.bias {
-                    Some(b) => Some(upload(device, b)?),
-                    None => None,
-                },
-                gate: wrap_experts(device, &m.gate)?,
-                up: wrap_experts(device, &m.up)?,
-                down: wrap_experts(device, &m.down)?,
-                shared: match &m.shared {
-                    Some(s) => Some(GpuShared {
-                        gate: wrap(device, &s.gate)?,
-                        up: wrap(device, &s.up)?,
-                        down: wrap(device, &s.down)?,
-                        gate_inp: match &s.gate_inp {
-                            Some(g) => Some(wrap(device, g)?),
-                            None => None,
-                        },
-                    }),
-                    None => None,
-                },
-            })),
-        },
+            gate: wrap_experts(device, &m.gate)?,
+            up: wrap_experts(device, &m.up)?,
+            down: wrap_experts(device, &m.down)?,
+            shared: match &m.shared {
+                Some(s) => Some(GpuShared {
+                    gate: wrap(device, &s.gate)?,
+                    up: wrap(device, &s.up)?,
+                    down: wrap(device, &s.down)?,
+                    gate_inp: match &s.gate_inp {
+                        Some(g) => Some(wrap(device, g)?),
+                        None => None,
+                    },
+                }),
+                None => None,
+            },
+        })),
     })
 }
 
@@ -741,6 +848,9 @@ impl<'m> MetalEngine<'m> {
         let c = &model.cfg;
         if let Some(ink) = &c.inkling {
             inkling::check(c, ink)?;
+        }
+        if let Some(q) = &c.qwen4exp {
+            qwen4exp::check(c, q)?;
         }
         if c.recurrent.contains(&true) && (c.ssm_state != 128 || c.conv_kernel != 4) {
             return Err(backend(
@@ -773,7 +883,9 @@ impl<'m> MetalEngine<'m> {
         for (i, &k) in Kernel::ALL.iter().enumerate() {
             debug_assert_eq!(k as usize, i);
             let name = match k {
-                Kernel::AttnSplit => k.name(c.head_dim, attn_group),
+                Kernel::AttnSplit | Kernel::AttnSelSplit => k.name(c.head_dim, attn_group),
+                // the other models don't run it: group 1's
+                Kernel::InkAttnSplit if c.inkling.is_none() => k.name(c.head_dim, 1),
                 _ => k.name(c.head_dim, group),
             };
             let f = library
@@ -812,6 +924,14 @@ impl<'m> MetalEngine<'m> {
             Some(m) => Some(inkling::GpuInkling::new(&device, c, m)?),
             None => None,
         };
+        let q4 = match &model.qwen4exp {
+            Some(m) => Some(qwen4exp::GpuQ4::new(&device, &model.cfg, m)?),
+            None => None,
+        };
+        let cvec = match &model.control {
+            Some(cv) => Some(qwen4exp::GpuCvec::new(&device, cv, c.n_layer)?),
+            None => None,
+        };
 
         Ok(MetalEngine {
             output_norm: upload(&device, &model.output_norm)?,
@@ -826,6 +946,8 @@ impl<'m> MetalEngine<'m> {
             mtp,
             max_batch: max_batch.max(1),
             ink,
+            q4,
+            cvec,
         })
     }
 
@@ -916,7 +1038,8 @@ impl<'m> MetalEngine<'m> {
                     0,
                 )
             }
-            _ if n <= MMV_MAX_ROWS => self.dispatch(
+            // mmv takes 4 spans of 32 a step: k a multiple of 128
+            _ if n <= MMV_MAX_ROWS && w.cols.is_multiple_of(MMV_K) => self.dispatch(
                 enc,
                 mmv_kernel(w.ty).expect("checked at load"),
                 [w.rows.div_ceil(MMV_WEIGHT_ROWS), n.div_ceil(MMV_ROWS), 1],
@@ -1078,6 +1201,7 @@ fn copy_out(buf: &Buffer, offset: usize, len: usize) -> Result<Vec<u8>, Error> {
 struct MetalSnapshot {
     layers: Vec<LayerSnapshot>,
     mtp: Option<MtpSnapshot>,
+    q4: Option<qwen4exp::Q4Snapshot>,
 }
 
 enum LayerSnapshot {
@@ -1135,6 +1259,8 @@ struct Scratch {
     mtp: Option<MtpScratch>,
     /// `inkling2_loop`'s own buffers
     ink: Option<inkling::InkScratch>,
+    /// `qwen4exp`'s own buffers
+    q4: Option<qwen4exp::Q4Scratch>,
 }
 
 /// The buffers of a mixture of experts feed-forward, see `moe_route`
@@ -1199,6 +1325,8 @@ struct Seq {
     memory: SessionMemory,
     /// the slots of `inkling2_loop` (then `layers` is empty)
     ink: Vec<inkling::InkSlot>,
+    /// the state of `qwen4exp` beyond its layers'
+    q4: Option<Box<qwen4exp::Q4Seq>>,
 }
 
 struct MetalSession<'e> {
@@ -1355,12 +1483,16 @@ impl Shape<'_> {
         let (conv, s) = self.delta_net_state();
         let (window, ring) = (self.window_layers(), self.metal_ring(context, max_batch));
         let window_bytes = window * 2 * pages(self.metal_window_bytes(context, max_batch));
+        let (q4_kv, q4_recurrent, q4_scratch, q4_per_token) =
+            qwen4exp::seq_bytes(c, context, slots, max_batch);
         SessionMemory {
             // windows as long as the context grow with it
             kv: attention * 2 * pages(kv_bytes(context, self.kv_dim()))
-                + if ring.is_none() { window_bytes } else { 0 },
+                + if ring.is_none() { window_bytes } else { 0 }
+                + q4_kv,
             recurrent: self.delta_net_layers() * (pages(slots * 4 * conv) + pages(slots * 4 * s))
-                + if ring.is_some() { window_bytes } else { 0 },
+                + if ring.is_some() { window_bytes } else { 0 }
+                + q4_recurrent,
             draft_head: if mtp && self.draft_head() > 0 {
                 pages(self.draft_head())
             } else {
@@ -1370,13 +1502,14 @@ impl Shape<'_> {
                 mtp_bytes(c, slots).map(pages).iter().sum()
             } else {
                 0
-            },
+            } + q4_scratch,
             // the logits of a verify pass, copied out
             transient: 4 * slots * c.n_vocab,
             kv_per_token: (attention + if ring.is_none() { window } else { 0 })
                 * 2
                 * 2
-                * self.kv_dim(),
+                * self.kv_dim()
+                + q4_per_token,
         }
     }
 
@@ -1392,6 +1525,10 @@ impl Shape<'_> {
             bytes += mtp_scratch_bytes(c, b).map(pages).iter().sum::<usize>();
         }
         bytes += inkling::scratch_bytes(c, b)
+            .into_iter()
+            .map(pages)
+            .sum::<usize>();
+        bytes += qwen4exp::scratch_bytes(c, b)
             .into_iter()
             .map(pages)
             .sum::<usize>();
@@ -1499,6 +1636,7 @@ impl Scratch {
                 None
             },
             ink: inkling::InkScratch::new(e, &mut a, b)?,
+            q4: qwen4exp::Q4Scratch::new(e, &mut a, b)?,
         };
         debug_assert_eq!(a.bytes, e.model.shape().metal_scratch(b, logit_rows, mtp));
         Ok(s)
@@ -1580,6 +1718,12 @@ impl Seq {
         } else {
             None
         };
+        let q4 = match &e.q4 {
+            Some(_) => Some(Box::new(qwen4exp::Q4Seq::new(
+                e, &mut a, context, slots, max_batch,
+            )?)),
+            None => None,
+        };
         debug_assert_eq!(a.bytes, memory.allocated());
         Ok(Seq {
             layers,
@@ -1592,6 +1736,7 @@ impl Seq {
             n_past: 0,
             memory,
             ink: Vec::new(),
+            q4,
         })
     }
 
@@ -1679,10 +1824,14 @@ impl Seq {
             Some(_) => unreachable!("the MTP head has an attention layer"),
             None => None,
         };
+        let q4 = match &self.q4 {
+            Some(q4) => Some(q4.snapshot(e, self.n_past, self.slot, &mut bytes)?),
+            None => None,
+        };
         Ok(Snapshot::new(
             self.n_past,
             bytes,
-            MetalSnapshot { layers, mtp },
+            MetalSnapshot { layers, mtp, q4 },
         ))
     }
 
@@ -1720,8 +1869,17 @@ impl Seq {
                 }
                 (None, _) => true,
             };
+        let fits = fits
+            && match (&self.q4, &snap.q4) {
+                (Some(q4), Some(sq)) => q4.fits(e, sq, n_past),
+                (None, None) => true,
+                _ => false,
+            };
         if !fits {
             return Err(Error::Snapshot("taken from another model"));
+        }
+        if let (Some(q4), Some(sq)) = (&mut self.q4, &snap.q4) {
+            q4.restore(sq);
         }
 
         // the states go to slot 0
@@ -1772,6 +1930,40 @@ fn window_rows(c: &Config, i: usize, n_past: usize) -> usize {
     }
 }
 
+/// The positions each token of a sequence attends to in a sparse attention
+/// layer (`qwen4exp`): `count[t]` of them in the row `t` of `sel`, `stride`
+/// ints a row, see `qsa_select` in the shaders
+struct SelBufs<'a> {
+    sel: B<'a>,
+    count: B<'a>,
+    stride: usize,
+}
+
+#[repr(C)]
+struct SelArgs {
+    n_head: i32,
+    n_kv: i32,
+    hd: i32,
+    scale: f32,
+    sel_stride: i32,
+}
+
+#[repr(C)]
+struct SelSplitArgs {
+    n_head: i32,
+    n_kv: i32,
+    scale: f32,
+    splits: i32,
+    chunk: i32,
+    sel_stride: i32,
+}
+
+/// Simdgroups of an `attn_sel` threadgroup. Passes of up to `ATTN_SEL_FEW`
+/// tokens, whose (head, token) threadgroups would be few, take
+/// `attn_sel_split` instead.
+const ATTN_SEL_NSG: usize = 4;
+const ATTN_SEL_FEW: usize = 8;
+
 /// A sequence's tokens in a pass: rows `row0..row0 + n` of the activations,
 /// at positions `pos0..` of its layer state `ls`. With `save`, a delta net
 /// keeps its states after each token.
@@ -1782,6 +1974,8 @@ struct Seg<'a> {
     pos0: usize,
     slot: usize,
     slots: usize,
+    /// the sequence's context
+    context: usize,
     save: bool,
 }
 
@@ -1833,6 +2027,9 @@ impl MetalEngine<'_> {
     fn pass(&self, s: &Scratch, items: &mut [(&mut Seq, &[TokenId], Pass)]) -> Vec<Vec<Vec<f32>>> {
         if let Some(ink) = &self.ink {
             return self.ink_pass(ink, s, items);
+        }
+        if let Some(g4) = &self.q4 {
+            return self.q4_pass(g4, s, items);
         }
         let c = self.cfg();
         let emb = c.n_embd;
@@ -1924,9 +2121,11 @@ impl MetalEngine<'_> {
                         slot: seq.slot,
                         slots: seq.slots,
                         save: *pass == Pass::Verify,
+                        context: seq.context,
                     })
                     .collect();
                 self.encode_layer(enc, s, layer, &segs, n);
+                self.encode_cvec(enc, i, x, n);
             }
 
             // normalized hidden states: every row for the MTP head and
@@ -2001,6 +2200,7 @@ impl MetalEngine<'_> {
                         slot: seq.slot,
                         slots: seq.slots,
                         save: false,
+                        context: seq.context,
                     };
                     self.encode_layer(enc, s, &gm.layer, &[seg], rows);
                 }
@@ -2084,6 +2284,7 @@ impl MetalEngine<'_> {
                     slot: seq.slot,
                     slots: seq.slots,
                     save: false,
+                    context: seq.context,
                 };
                 self.encode_layer(enc, s, &gm.layer, &[seg], 1);
                 self.rms_norm(
@@ -2169,11 +2370,49 @@ impl MetalEngine<'_> {
         n: usize,
     ) {
         let c = self.cfg();
-        let (emb, hd) = (c.n_embd, c.head_dim);
+        let emb = c.n_embd;
         let (x, h, y) = (B::at(&s.x), B::at(&s.h), B::at(&s.y));
 
         self.rms_norm(enc, x, &layer.attn_norm, h, None, n, emb);
-        match &layer.mixer {
+        self.encode_mixer(enc, s, &layer.mixer, segs, n, None);
+        self.elementwise(enc, Kernel::AddInplace, x, y, n * emb);
+
+        self.rms_norm(enc, x, &layer.post_norm, h, None, n, emb);
+        match &layer.ffn {
+            GpuFfn::Dense { gate, up, down } => {
+                self.encode_dense_ffn(enc, s, gate, up, down, n, y);
+                self.elementwise(enc, Kernel::AddInplace, x, y, n * emb);
+            }
+            GpuFfn::Moe(m) => self.encode_moe(
+                enc,
+                s,
+                &m.router,
+                m.bias.as_ref(),
+                [&m.gate, &m.up, &m.down],
+                m.shared.as_ref(),
+                n,
+                x,
+            ),
+        }
+    }
+
+    /// The token mixer of a layer over its input `s.h` of `n` tokens, the
+    /// rows of the sequences `segs`, into `s.y`. With `sel`, the attention
+    /// of a sequence that has one attends to the positions it lists per
+    /// token (`qwen4exp`'s sparse attention), see [`SelBufs`].
+    fn encode_mixer(
+        &self,
+        enc: &Encoder,
+        s: &Scratch,
+        mixer: &GpuMixer,
+        segs: &[Seg<'_>],
+        n: usize,
+        sel: Option<&[Option<SelBufs<'_>>]>,
+    ) {
+        let c = self.cfg();
+        let hd = c.head_dim;
+        let (h, y) = (B::at(&s.h), B::at(&s.y));
+        match mixer {
             GpuMixer::DeltaNet {
                 wqkv,
                 wgate,
@@ -2184,6 +2423,7 @@ impl MetalEngine<'_> {
                 dt_bias,
                 a,
                 norm,
+                gate_sigmoid,
             } => {
                 let (sd, hk, hv) = (c.ssm_state, c.ssm_k_heads, c.ssm_v_heads);
                 let conv_dim = c.conv_dim();
@@ -2253,16 +2493,28 @@ impl MetalEngine<'_> {
                     self.dispatch(enc, Kernel::Gdn128, [sd / 4, hv, 1], [32, 4, 1], 0);
                 }
 
-                // norm(o) * silu(z), per head, in place
-                self.rms_norm(
-                    enc,
-                    B::at(&s.o),
-                    norm,
-                    B::at(&s.o),
-                    Some(B::at(&s.a2)),
-                    n * hv,
-                    sd,
-                );
+                // norm(o) * silu(z) (or sigmoid(z)), per head, in place
+                if *gate_sigmoid {
+                    let args = NormArgs {
+                        n: sd as i32,
+                        eps: c.eps,
+                        gated: 1,
+                        ostride: sd as i32,
+                    };
+                    Self::args(enc, &args);
+                    Self::bind(enc, &[B::at(&s.o), B::at(norm), B::at(&s.o), B::at(&s.a2)]);
+                    self.dispatch(enc, Kernel::RmsNormSig, [n * hv, 1, 1], [32, 1, 1], 0);
+                } else {
+                    self.rms_norm(
+                        enc,
+                        B::at(&s.o),
+                        norm,
+                        B::at(&s.o),
+                        Some(B::at(&s.a2)),
+                        n * hv,
+                        sd,
+                    );
+                }
                 self.matmul(enc, wout, B::at(&s.o), n, y);
             }
             GpuMixer::Attention {
@@ -2287,7 +2539,7 @@ impl MetalEngine<'_> {
                 let q_rows = if c.attn_gate { 2 * qd } else { qd };
                 // a buffer for the kernels to bind when the layer has no sinks
                 let sinks = sinks.as_ref().unwrap_or(q_norm);
-                for g in segs {
+                for (gi, g) in segs.iter().enumerate() {
                     let LayerState::Attention { k: kc, v: vc, ring } = g.ls else {
                         unreachable!("layer / state kind mismatch")
                     };
@@ -2326,7 +2578,7 @@ impl MetalEngine<'_> {
                         window: window.map_or(0, |w| w as i32),
                         lo: lo as i32,
                         mask: ring.map_or(-1, |r| r as i32 - 1),
-                        sinks: self.has_sinks(&layer.mixer) as i32,
+                        sinks: self.has_sinks(mixer) as i32,
                     };
                     MetalEngine::args(enc, &args);
                     MetalEngine::bind(
@@ -2351,7 +2603,71 @@ impl MetalEngine<'_> {
                         0,
                     );
 
-                    if n >= ATTN_FLASH_MIN {
+                    let sel_seg = sel.and_then(|sel| sel[gi].as_ref());
+                    if let Some(sb) = sel_seg.filter(|_| n <= ATTN_SEL_FEW) {
+                        // a few tokens: split-K over their lists, the G
+                        // heads of a kv head reading each row once
+                        let (splits, chunk) = attn_splits(c, sb.stride, n, s.batch);
+                        MetalEngine::args(
+                            enc,
+                            &SelSplitArgs {
+                                n_head: c.n_head as i32,
+                                n_kv: c.n_head_kv as i32,
+                                scale: 1.0 / (hd as f32).sqrt(),
+                                splits: splits as i32,
+                                chunk: chunk as i32,
+                                sel_stride: sb.stride as i32,
+                            },
+                        );
+                        MetalEngine::bind(
+                            enc,
+                            &[
+                                q,
+                                B::at(kc),
+                                B::at(vc),
+                                B::at(&s.part_o),
+                                B::at(&s.part_ml),
+                                sb.sel,
+                                sb.count,
+                            ],
+                        );
+                        let shmem = 4 * (2 * self.attn_nsg * group + group * hd);
+                        self.dispatch(
+                            enc,
+                            Kernel::AttnSelSplit,
+                            [c.n_head_kv, splits, n],
+                            [32 * self.attn_nsg, 1, 1],
+                            shmem,
+                        );
+                        MetalEngine::args(
+                            enc,
+                            &AttnArgs {
+                                splits: splits as i32,
+                                chunk: chunk as i32,
+                                sinks: 0,
+                                ..args
+                            },
+                        );
+                        MetalEngine::bind(
+                            enc,
+                            &[B::at(&s.part_o), B::at(&s.part_ml), qg, o, B::at(sinks)],
+                        );
+                        self.dispatch(enc, Kernel::AttnReduce, [c.n_head, n, 1], [hd, 1, 1], 0);
+                    } else if let Some(sb) = sel_seg {
+                        let args = SelArgs {
+                            n_head: c.n_head as i32,
+                            n_kv: c.n_head_kv as i32,
+                            hd: hd as i32,
+                            scale: 1.0 / (hd as f32).sqrt(),
+                            sel_stride: sb.stride as i32,
+                        };
+                        MetalEngine::args(enc, &args);
+                        MetalEngine::bind(enc, &[q, B::at(kc), B::at(vc), sb.sel, sb.count, qg, o]);
+                        let max_sg =
+                            self.k.get(Kernel::AttnSel).maxTotalThreadsPerThreadgroup() / 32;
+                        let nsg = ATTN_SEL_NSG.min(max_sg);
+                        self.dispatch(enc, Kernel::AttnSel, [c.n_head, n, 1], [32 * nsg, 1, 1], 0);
+                    } else if n >= ATTN_FLASH_MIN {
                         MetalEngine::args(enc, &args);
                         MetalEngine::bind(enc, &[q, B::at(kc), B::at(vc), qg, o, B::at(sinks)]);
                         // queries (half), scores, and a float per row
@@ -2403,24 +2719,6 @@ impl MetalEngine<'_> {
                 self.matmul(enc, wo, B::at(&s.o), n, y);
             }
         }
-        self.elementwise(enc, Kernel::AddInplace, x, y, n * emb);
-
-        self.rms_norm(enc, x, &layer.post_norm, h, None, n, emb);
-        match &layer.ffn {
-            GpuFfn::Dense { gate, up, down } => {
-                self.encode_dense_ffn(enc, s, gate, up, down, n, y);
-                self.elementwise(enc, Kernel::AddInplace, x, y, n * emb);
-            }
-            GpuFfn::Moe(m) => self.encode_moe(
-                enc,
-                s,
-                &m.router,
-                m.bias.as_ref(),
-                [&m.gate, &m.up, &m.down],
-                m.shared.as_ref(),
-                n,
-            ),
-        }
     }
 
     /// `down(silu(gate h) * up h)` of `n` tokens into `out`, through `a1`
@@ -2463,6 +2761,7 @@ impl MetalEngine<'_> {
         [gate, up, down]: [&GpuExperts; 3],
         shared: Option<&GpuShared>,
         n: usize,
+        acc: B<'_>,
     ) {
         let c = self.cfg();
         let m = s.moe.as_ref().expect("moe scratch for a moe model");
@@ -2624,7 +2923,7 @@ impl MetalEngine<'_> {
         MetalEngine::bind(
             enc,
             &[
-                B::at(&s.x),
+                acc,
                 B::at(&m.out),
                 B::at(&m.weights),
                 B::at(&s.y),
@@ -2857,5 +3156,175 @@ impl Batch for MetalBatch<'_> {
     fn restore(&mut self, seq: SeqId, snapshot: &Snapshot) -> Result<(), Error> {
         let e = self.e;
         self.seq_mut(seq).restore(e, snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::dequantize_row;
+
+    /// One weight matrix times `n` input rows through the `mv` (when it has
+    /// one), `mmv` and `mm` kernels of its type, against the dequantized
+    /// product on the CPU
+    #[test]
+    fn quant_kernels_match_dequantized() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), None)
+            .expect("shaders compile");
+        let pipeline = |k: Kernel| {
+            let f = library
+                .newFunctionWithName(&NSString::from_str(&k.name(128, 1)))
+                .expect("kernel exists");
+            device
+                .newComputePipelineStateWithFunction_error(&f)
+                .expect("pipeline")
+        };
+        let queue = device.newCommandQueue().unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (ty, rows, cols) in [
+            (GgmlType::Q4_0, 72, 512),
+            (GgmlType::Q8_0, 72, 512),
+            (GgmlType::Q6K, 72, 512),
+            (GgmlType::Q4K, 72, 512),
+            (GgmlType::Q2_0, 13, 640),
+            (GgmlType::Q5_0, 72, 512),
+            (GgmlType::Q2_0, 72, 512),
+            (GgmlType::Q3K, 72, 512),
+            (GgmlType::IQ4NL, 72, 512),
+            (GgmlType::IQ4XS, 72, 512),
+            // qwen4exp's hyper-connections: few rows, few columns
+            (GgmlType::F16, 72, 512),
+            (GgmlType::BF16, 4, 1024),
+            (GgmlType::BF16, 72, 320),
+            (GgmlType::BF16, 320, 1024),
+        ] {
+            let (_, bs) = ty.block();
+            let row_bytes = ty.row_size(cols);
+            let mut w: Vec<u8> = (0..rows * row_bytes).map(|_| rnd() as u8).collect();
+            // f16 scales of about +-0.01, where each type keeps its scale
+            let scale_at = match ty {
+                GgmlType::Q6K => 208,
+                GgmlType::Q3K => 108,
+                _ => 0,
+            };
+            if ty == GgmlType::BF16 {
+                // finite values of about +-1
+                for v in w.chunks_exact_mut(2) {
+                    v[1] = (v[1] & 0x80) | 0x3F;
+                }
+            } else if ty == GgmlType::F16 {
+                for v in w.chunks_exact_mut(2) {
+                    v[1] = (v[1] & 0x83) | 0x38;
+                }
+            } else {
+                for (i, blk) in w.chunks_exact_mut(bs).enumerate() {
+                    let h: u16 = if i % 3 == 0 { 0xA11E } else { 0x211E };
+                    blk[scale_at..scale_at + 2].copy_from_slice(&h.to_le_bytes());
+                    // and the f16 minimum of the types with one
+                    if ty == GgmlType::Q4K {
+                        blk[2..4].copy_from_slice(&0x211Eu16.to_le_bytes());
+                    }
+                }
+            }
+            let mut wd = vec![0f32; rows * cols];
+            for r in 0..rows {
+                dequantize_row(
+                    ty,
+                    &w[r * row_bytes..(r + 1) * row_bytes],
+                    &mut wd[r * cols..(r + 1) * cols],
+                );
+            }
+            let wbuf = unsafe {
+                device.newBufferWithBytes_length_options(
+                    NonNull::new(w.as_mut_ptr() as *mut c_void).unwrap(),
+                    w.len(),
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .unwrap();
+            for n in [1usize, 2, 5, 13, 40] {
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
+                    .collect();
+                let xbuf = upload(&device, &x).unwrap();
+                let mut kernels = vec![];
+                if let Some((k, rpt, threads)) = mv_kernel(ty).filter(|_| n <= MV_MAX_ROWS) {
+                    kernels.push((k, [rows.div_ceil(rpt), n, 1], [threads, 1, 1], 0));
+                }
+                if n <= MMV_MAX_ROWS && cols.is_multiple_of(MMV_K) {
+                    let k = mmv_kernel(ty).unwrap();
+                    let grid = [rows.div_ceil(MMV_WEIGHT_ROWS), n.div_ceil(MMV_ROWS), 1];
+                    kernels.push((k, grid, [64, 1, 1], 0));
+                }
+                let grid = [n.div_ceil(32), rows.div_ceil(64), 1];
+                kernels.push((mm_kernel(ty).unwrap(), grid, [128, 1, 1], 8192));
+                for (k, grid, threads, shmem) in kernels {
+                    // a guard past the output, which no kernel must write
+                    let guard = 4096;
+                    let out = zeroed(&device, 4 * n * rows + 4 * guard).unwrap();
+                    let args = MatArgs {
+                        k: cols as i32,
+                        rows: rows as i32,
+                        n: n as i32,
+                        pad: 0,
+                        w_row_bytes: row_bytes as u64,
+                        x_row_bytes: (cols * 4) as u64,
+                    };
+                    let cb = queue.commandBuffer().unwrap();
+                    let enc = cb.computeCommandEncoder().unwrap();
+                    enc.setComputePipelineState(&pipeline(k));
+                    if shmem > 0 {
+                        unsafe { enc.setThreadgroupMemoryLength_atIndex(shmem, 0) };
+                    }
+                    MetalEngine::args(&enc, &args);
+                    MetalEngine::bind(&enc, &[B(&wbuf, 0), B(&xbuf, 0), B(&out, 0)]);
+                    let size = |v: [usize; 3]| MTLSize {
+                        width: v[0],
+                        height: v[1],
+                        depth: v[2],
+                    };
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(size(grid), size(threads));
+                    enc.endEncoding();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    let all = unsafe {
+                        std::slice::from_raw_parts(
+                            out.contents().as_ptr() as *const f32,
+                            n * rows + guard,
+                        )
+                    };
+                    assert!(
+                        all[n * rows..].iter().all(|&v| v == 0.0),
+                        "{ty:?} {} n={n} rows={rows}: writes past the output",
+                        k.name(128, 1)
+                    );
+                    let got = &all[..n * rows];
+                    for t in 0..n {
+                        for r in 0..rows {
+                            let (wr, xt) = (&wd[r * cols..][..cols], &x[t * cols..][..cols]);
+                            let want: f32 = wr.iter().zip(xt).map(|(a, b)| a * b).sum();
+                            let mag: f32 = wr.iter().zip(xt).map(|(a, b)| (a * b).abs()).sum();
+                            let g = got[t * rows + r];
+                            // mm rounds the operands to half
+                            assert!(
+                                (g - want).abs() <= 2e-3 * mag + 1e-6,
+                                "{ty:?} {} n={n} row {r} token {t}: {g} vs {want}",
+                                k.name(128, 1)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

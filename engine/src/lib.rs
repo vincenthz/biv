@@ -15,6 +15,7 @@ extern crate std;
 #[cfg(feature = "std")]
 pub mod batch;
 pub mod chat;
+pub mod control;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod engine;

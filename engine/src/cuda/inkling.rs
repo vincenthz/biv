@@ -1451,6 +1451,7 @@ mod tests {
                 shared_gate: false,
             }),
             n_dense_lead: 0,
+            qwen4exp: None,
             inkling: Some(InklingConfig {
                 n_rel: 16,
                 rel_extent: 1024,

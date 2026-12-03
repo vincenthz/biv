@@ -207,8 +207,38 @@ node! {
         loop_ffn_ctrl_gain: Param,
         loop_ffn_ctrl_forget: Param,
 
+        /// `qwen4exp`: the hyper-connection mixers before the token mixer
+        /// and before the feed-forward: the norm of the streams, the gate's
+        /// bottleneck down and up, and the streams' write weights
+        hc_attn_norm: Param,
+        hc_attn_down: Param,
+        hc_attn_up: Param,
+        hc_attn_inject: Param,
+        hc_ffn_norm: Param,
+        hc_ffn_down: Param,
+        hc_ffn_up: Param,
+        hc_ffn_inject: Param,
+        /// `qwen4exp`: the n-gram embeddings' key and value projections, the
+        /// norms of the key, the streams and the gated value, and the conv
+        /// `[channel][tap]`
+        ple_key: Param,
+        ple_value: Param,
+        ple_norm_key: Param,
+        ple_norm_query: Param,
+        ple_norm_conv: Param,
+        ple_conv1d: Param,
+        /// `qwen4exp`: the indexer of the sparse attention
+        indexer: BlockIndexer,
+
         /// the MTP head on top of this layer
         nextn: Nextn,
+    }
+
+    pub struct BlockIndexer {
+        q_proj: Param,
+        k_proj: Param,
+        q_norm: Param,
+        k_norm: Param,
     }
 
     pub struct Nextn {
@@ -229,6 +259,13 @@ pub struct Tensors {
     /// the query of the depth mix before the output norm (`inkling2_loop`)
     pub output_res_query: Param,
     pub output: Param,
+    /// the hyper-connection mixer of the streams before the output head,
+    /// which stands for the output norm (`qwen4exp`)
+    pub output_hc_norm: Param,
+    pub output_hc_down: Param,
+    pub output_hc_up: Param,
+    /// the n-gram embeddings' table, `[head_dim, rows]` (`qwen4exp`)
+    pub per_layer_token_embd: Param,
     pub blk: Vec<Block>,
     /// tensors with no field, or a name already taken, in file order
     pub extra: Vec<TensorInfo>,
@@ -245,6 +282,10 @@ impl Tensors {
             "output_norm" => self.output_norm.set(rest, t),
             "output_res_query" => self.output_res_query.set(rest, t),
             "output" => self.output.set(rest, t),
+            "output_hc_norm" => self.output_hc_norm.set(rest, t),
+            "output_hc_down" => self.output_hc_down.set(rest, t),
+            "output_hc_up" => self.output_hc_up.set(rest, t),
+            "per_layer_token_embd" => self.per_layer_token_embd.set(rest, t),
             "blk" => self.blk.set(rest, t),
             _ => Err(t),
         };
@@ -262,6 +303,10 @@ impl Tensors {
             "output_norm" => self.output_norm.get(rest),
             "output_res_query" => self.output_res_query.get(rest),
             "output" => self.output.get(rest),
+            "output_hc_norm" => self.output_hc_norm.get(rest),
+            "output_hc_down" => self.output_hc_down.get(rest),
+            "output_hc_up" => self.output_hc_up.get(rest),
+            "per_layer_token_embd" => self.per_layer_token_embd.get(rest),
             "blk" => TensorField::get(&self.blk, rest),
             _ => None,
         };

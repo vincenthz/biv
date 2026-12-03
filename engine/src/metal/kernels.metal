@@ -22,6 +22,26 @@ typedef struct { half d;         int8_t  qs[32]; } block_q8_0;
 typedef struct { half d; half dmin; uint8_t scales[12]; uint8_t qs[128]; } block_q4_K;
 typedef struct { half d; half dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; } block_q5_K;
 typedef struct { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; half d; } block_q6_K;
+typedef struct { half d; uint8_t qh[4]; uint8_t qs[16]; } block_q5_0;
+// 64 weights of 2 bits in order, 00 = -1 .. 11 = +2
+typedef struct { half d; uint8_t qs[16]; } block_q2_0;
+typedef struct { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; half d; } block_q3_K;
+typedef struct { half d; uint8_t qs[16]; } block_iq4_nl;
+typedef struct { half d; ushort scales_h; uint8_t scales_l[4]; uint8_t qs[128]; } block_iq4_xs;
+
+constant int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// the signed 6-bit scale `j` (of 16) of a q3_K block
+inline int q3k_scale(device const uint8_t * s, int j) {
+    const int lo = j < 8 ? (s[j] & 0xF) : (s[j - 8] >> 4);
+    const int hi = (s[8 + j%4] >> (2*(j/4))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
+
+// the 6-bit scale of sub-block `ib` (of 32 weights) of an iq4_xs block, minus 32
+inline int iq4xs_scale(device const block_iq4_xs * b, int ib) {
+    return (((b->scales_l[ib/2] >> 4*(ib%2)) & 0xF) | (((b->scales_h >> 2*ib) & 3) << 4)) - 32;
+}
 // 16 bf16 values, the "block" of the float matmul path
 typedef struct { ushort v[16]; } block_bf16;
 
@@ -509,6 +529,57 @@ void dequantize_q8_0(device const block_q8_0 *xb, short il, thread type4x4 & reg
     reg = (type4x4) reg_f;
 }
 
+// weights 16*il .. 16*il + 16 of the block, as the dequantize_* above
+template <typename type4x4>
+void dequantize_q5_0(device const block_q5_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    const uint32_t qh = uint32_t(xb->qh[0]) | (uint32_t(xb->qh[1]) << 8) | (uint32_t(xb->qh[2]) << 16) | (uint32_t(xb->qh[3]) << 24);
+    for (int i = 0; i < 16; i++) {
+        const int q = il ? (xb->qs[i] >> 4) : (xb->qs[i] & 0xF);
+        const int h = (qh >> (16*il + i)) & 1;
+        reg[i/4][i%4] = d * float((q | (h << 4)) - 16);
+    }
+}
+
+template <typename type4x4>
+void dequantize_q2_0(device const block_q2_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    for (int i = 0; i < 16; i++) {
+        const int q = (xb->qs[4*il + i/4] >> (2*(i%4))) & 3;
+        reg[i/4][i%4] = d * float(q - 1);
+    }
+}
+
+template <typename type4x4>
+void dequantize_q3_K(device const block_q3_K * xb, short il, thread type4x4 & reg) {
+    const int g = il/2, n = g/4, shift = 2*(g%4);
+    const float dl = float(xb->d) * q3k_scale(xb->scales, il);
+    const uint8_t m = 1 << g;
+    for (int i = 0; i < 16; i++) {
+        const int l = 16*(il%2) + i;
+        const int q = ((xb->qs[32*n + l] >> shift) & 3) - ((xb->hmask[l] & m) ? 0 : 4);
+        reg[i/4][i%4] = dl * float(q);
+    }
+}
+
+template <typename type4x4>
+void dequantize_iq4_nl(device const block_iq4_nl * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    for (int i = 0; i < 16; i++) {
+        reg[i/4][i%4] = d * float(kvalues_iq4nl[il ? (xb->qs[i] >> 4) : (xb->qs[i] & 0xF)]);
+    }
+}
+
+template <typename type4x4>
+void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread type4x4 & reg) {
+    const int ib = il/2;
+    const float dl = float(xb->d) * iq4xs_scale(xb, ib);
+    device const uint8_t * q = xb->qs + 16*ib;
+    for (int i = 0; i < 16; i++) {
+        reg[i/4][i%4] = dl * float(kvalues_iq4nl[(il & 1) ? (q[i] >> 4) : (q[i] & 0xF)]);
+    }
+}
+
 static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q) {
     return j < 4 ? uchar2{uchar(q[j+0+k] & 63), uchar(q[j+4+k] & 63)}
                  : uchar2{uchar((q[j+4+k] & 0xF) | ((q[j-4+k] & 0xc0) >> 2)), uchar((q[j+4+k] >> 4) | ((q[j-0+k] & 0xc0) >> 2))};
@@ -668,6 +739,69 @@ inline void deq_span(device const block_q6_K * x, int s, short fn, thread float2
     }
 }
 
+inline void deq_span(device const block_q5_0 * x, int s, short fn, thread float2 * w) {
+    device const block_q5_0 * b = x + s;
+    const float d = b->d;
+    const uint32_t qh = uint32_t(b->qh[0]) | (uint32_t(b->qh[1]) << 8) | (uint32_t(b->qh[2]) << 16) | (uint32_t(b->qh[3]) << 24);
+    FOR_UNROLL (short j = 0; j < 4; j++) {
+        const short e = 8*j + fn;
+        const short sh = j < 2 ? 0 : 4;
+        const uint8_t q0 = b->qs[(e    ) % 16] >> sh, q1 = b->qs[(e + 1) % 16] >> sh;
+        w[j] = float2(d*float(int((q0 & 0xF) | (((qh >> e) & 1) << 4)) - 16),
+                      d*float(int((q1 & 0xF) | (((qh >> (e + 1)) & 1) << 4)) - 16));
+    }
+}
+
+inline void deq_span(device const block_q2_0 * x, int s, short fn, thread float2 * w) {
+    device const block_q2_0 * b = x + s/2;
+    const float d = b->d;
+    device const uint8_t * q = b->qs + 8*(s%2);
+    FOR_UNROLL (short j = 0; j < 4; j++) {
+        // weights 8j + fn and 8j + fn + 1 share a byte (fn is even)
+        const uint8_t v = q[2*j + fn/4] >> (2*(fn%4));
+        w[j] = float2(d*float(int(v & 3) - 1), d*float(int((v >> 2) & 3) - 1));
+    }
+}
+
+inline void deq_span(device const block_q3_K * x, int s, short fn, thread float2 * w) {
+    device const block_q3_K * b = x + s/8;
+    const int g = s%8, n = g/4, shift = 2*(g%4);
+    const float d0 = float(b->d) * q3k_scale(b->scales, 2*g);
+    const float d1 = float(b->d) * q3k_scale(b->scales, 2*g + 1);
+    const uint8_t m = 1 << g;
+    FOR_UNROLL (short j = 0; j < 4; j++) {
+        const short l = 8*j + fn;
+        const int q0 = ((b->qs[32*n + l    ] >> shift) & 3) - ((b->hmask[l    ] & m) ? 0 : 4);
+        const int q1 = ((b->qs[32*n + l + 1] >> shift) & 3) - ((b->hmask[l + 1] & m) ? 0 : 4);
+        const float dl = j < 2 ? d0 : d1;
+        w[j] = float2(dl*float(q0), dl*float(q1));
+    }
+}
+
+inline void deq_span(device const block_iq4_nl * x, int s, short fn, thread float2 * w) {
+    device const block_iq4_nl * b = x + s;
+    const float d = b->d;
+    FOR_UNROLL (short j = 0; j < 4; j++) {
+        const short l = 8*(j%2) + fn;
+        const short sh = j < 2 ? 0 : 4;
+        w[j] = float2(d*float(kvalues_iq4nl[(b->qs[l] >> sh) & 0xF]),
+                      d*float(kvalues_iq4nl[(b->qs[l + 1] >> sh) & 0xF]));
+    }
+}
+
+inline void deq_span(device const block_iq4_xs * x, int s, short fn, thread float2 * w) {
+    device const block_iq4_xs * b = x + s/8;
+    const int ib = s%8;
+    const float d = float(b->d) * iq4xs_scale(b, ib);
+    device const uint8_t * q = b->qs + 16*ib;
+    FOR_UNROLL (short j = 0; j < 4; j++) {
+        const short l = 8*(j%2) + fn;
+        const short sh = j < 2 ? 0 : 4;
+        w[j] = float2(d*float(kvalues_iq4nl[(q[l] >> sh) & 0xF]),
+                      d*float(kvalues_iq4nl[(q[l + 1] >> sh) & 0xF]));
+    }
+}
+
 inline void deq_span(device const float4x4 * x, int s, short fn, thread float2 * w) {
     device const float * f = (device const float *) x + 32*s + fn;
     FOR_UNROLL (short j = 0; j < 4; j++) {
@@ -688,6 +822,107 @@ inline void deq_span(device const block_bf16 * x, int s, short fn, thread float2
         w[j] = float2(bf16_to_f32(f[8*j]), bf16_to_f32(f[8*j + 1]));
     }
 }
+
+// matvec of any type with a `deq_span`: 2 rows a threadgroup of 4
+// simdgroups (old)
+template<typename block_q, short NR0_, short NSG_>
+inline void mv_span(MV_IMPL_ARGS) {
+    constexpr short NR0 = 2;
+    constexpr short NSG = 4;
+    constexpr short NW = 32;
+    const int nb = k/32;
+    const int r0 = tgx*NR0;
+    device const block_q * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int rr = min(r0 + row, rows - 1);
+        ax[row] = (device const block_q *) (src0 + rr*w_row_bytes);
+    }
+    float sumf[NR0] = { 0.f };
+    const short ix = tiisg/4;
+    const short fn = 2*(tiisg%4);
+    for (int ib = sgitg*8 + ix; ib < nb; ib += NSG*8) {
+        device const float * yb = y + ib*32 + fn;
+        float2 yl[4];
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            yl[j] = *(device const float2 *) (yb + 8*j);
+        }
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            float2 w[4];
+            deq_span(ax[row], ib, fn, w);
+            float acc = 0.f;
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                acc += dot(w[j], yl[j]);
+            }
+            sumf[row] += acc;
+        }
+    }
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (sgitg == 0) {
+            shmem[NW*row + tiisg] = 0.f;
+        }
+        sumf[row] = simd_sum(sumf[row]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem[NW*row + sgitg] = sumf[row];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short row = 0; row < NR0 && r0 + row < rows; ++row) {
+        const float tot = simd_sum(shmem[NW*row + tiisg]);
+        if (tiisg == 0 && sgitg == 0) {
+            dst_f32[r0 + row] = tot;
+        }
+    }
+}
+
+MV_KERNELS(mv_q4_K, mv_id_q4_K, mv_span<block_q4_K, 4, 4>)
+MV_KERNELS(mv_q5_0, mv_id_q5_0, mv_span<block_q5_0, 4, 4>)
+// matvec: q2_0, NR0 rows a simdgroup, NSG simdgroups: 4 lanes a block of
+// 64, each 4 bytes (16 weights), 8 blocks a step; `d (q - 1) . y` summed as
+// `d (q . y - sum y)`
+template<short NR0, short NSG>
+inline void mv_q2_0_impl(MV_IMPL_ARGS) {
+    const int nb = k/64;
+    const int r0 = (tgx*NSG + sgitg)*NR0;
+    const short ix = tiisg/4;
+    const short il = tiisg%4;
+
+    device const block_q2_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int rr = min(r0 + row, rows - 1);
+        ax[row] = (device const block_q2_0 *) (src0 + rr*w_row_bytes);
+    }
+    float sumf[NR0] = { 0.f };
+    for (int ib = ix; ib < nb; ib += 8) {
+        device const float4 * yb = (device const float4 *) (y + ib*64 + il*16);
+        const float4 y0 = yb[0], y1 = yb[1], y2 = yb[2], y3 = yb[3];
+        const float sumy = dot(y0 + y1 + y2 + y3, float4(1.f));
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const block_q2_0 * b = ax[row] + ib;
+            device const ushort * q = (device const ushort *) (b->qs + 4*il);
+            const uint q0 = q[0], q1 = q[1];
+            const float acc =
+                dot(y0, float4(q0 & 3, (q0 >> 2) & 3, (q0 >> 4) & 3, (q0 >> 6) & 3)) +
+                dot(y1, float4((q0 >> 8) & 3, (q0 >> 10) & 3, (q0 >> 12) & 3, (q0 >> 14) & 3)) +
+                dot(y2, float4(q1 & 3, (q1 >> 2) & 3, (q1 >> 4) & 3, (q1 >> 6) & 3)) +
+                dot(y3, float4((q1 >> 8) & 3, (q1 >> 10) & 3, (q1 >> 12) & 3, (q1 >> 14) & 3));
+            sumf[row] += float(b->d)*(acc - sumy);
+        }
+    }
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && r0 + row < rows) {
+            dst_f32[r0 + row] = tot;
+        }
+    }
+}
+
+MV_KERNELS(mv_q2_0, mv_id_q2_0, mv_q2_0_impl<4, 4>)
+MV_KERNELS(mv_q3_K, mv_id_q3_K, mv_span<block_q3_K, 4, 4>)
+MV_KERNELS(mv_iq4_nl, mv_id_iq4_nl, mv_span<block_iq4_nl, 4, 4>)
+MV_KERNELS(mv_iq4_xs, mv_id_iq4_xs, mv_span<block_iq4_xs, 4, 4>)
 
 // RT row fragments and TT input fragments (8 rows each) per simdgroup, U
 // spans per step (loads first)
@@ -780,6 +1015,11 @@ MMV_T("mmv_q8_0", block_q8_0)
 MMV_T("mmv_q4_K", block_q4_K)
 MMV_T("mmv_q5_K", block_q5_K)
 MMV_T("mmv_q6_K", block_q6_K)
+MMV_T("mmv_q5_0", block_q5_0)
+MMV_T("mmv_q2_0", block_q2_0)
+MMV_T("mmv_q3_K", block_q3_K)
+MMV_T("mmv_iq4_nl", block_iq4_nl)
+MMV_T("mmv_iq4_xs", block_iq4_xs)
 
 // ---------------------------------------------------------------------------
 // matmul with simdgroup matrices: 64 weight rows x 32 input rows per
@@ -966,6 +1206,11 @@ template [[host_name("mm_q8_0")]] kernel mm_t mm<block_q8_0, 2,     dequantize_q
 template [[host_name("mm_q4_K")]] kernel mm_t mm<block_q4_K, QK_NL, dequantize_q4_K>;
 template [[host_name("mm_q5_K")]] kernel mm_t mm<block_q5_K, QK_NL, dequantize_q5_K>;
 template [[host_name("mm_q6_K")]] kernel mm_t mm<block_q6_K, QK_NL, dequantize_q6_K>;
+template [[host_name("mm_q5_0")]] kernel mm_t mm<block_q5_0, 2,     dequantize_q5_0>;
+template [[host_name("mm_q2_0")]] kernel mm_t mm<block_q2_0, 4,     dequantize_q2_0>;
+template [[host_name("mm_q3_K")]] kernel mm_t mm<block_q3_K, QK_NL, dequantize_q3_K>;
+template [[host_name("mm_iq4_nl")]] kernel mm_t mm<block_iq4_nl, 2, dequantize_iq4_nl>;
+template [[host_name("mm_iq4_xs")]] kernel mm_t mm<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
 
 
 // ---------------------------------------------------------------------------
@@ -1284,6 +1529,8 @@ template [[host_name("attn_split_" #hd "_" #g)]] kernel void attn_split<hd, g, h
     device float *, device float *, threadgroup float *, uint3, ushort, ushort, ushort);
 ATTN_SPLIT(128, 1, 1, 2) ATTN_SPLIT(128, 2, 2, 2) ATTN_SPLIT(128, 4, 2, 2) ATTN_SPLIT(128, 6, 2, 3) ATTN_SPLIT(128, 8, 2, 4)
 ATTN_SPLIT(256, 1, 1, 2) ATTN_SPLIT(256, 2, 2, 2) ATTN_SPLIT(256, 4, 2, 2) ATTN_SPLIT(256, 6, 2, 3) ATTN_SPLIT(256, 8, 2, 4)
+// qwen4exp: 24 heads on 2 kv heads
+ATTN_SPLIT(128, 12, 2, 6) ATTN_SPLIT(256, 12, 2, 6)
 
 // Merge the `splits` partials of one (head, token), one thread per dim, and
 // gate the result by sigmoid(gate), the second half of each head of the
@@ -2024,6 +2271,11 @@ MMV_ID("mmv_id_q8_0", block_q8_0)
 MMV_ID("mmv_id_q4_K", block_q4_K)
 MMV_ID("mmv_id_q5_K", block_q5_K)
 MMV_ID("mmv_id_q6_K", block_q6_K)
+MMV_ID("mmv_id_q5_0", block_q5_0)
+MMV_ID("mmv_id_q2_0", block_q2_0)
+MMV_ID("mmv_id_q3_K", block_q3_K)
+MMV_ID("mmv_id_iq4_nl", block_iq4_nl)
+MMV_ID("mmv_id_iq4_xs", block_iq4_xs)
 
 // `mm` over a tile of up to 32 pairs: the
 // weights of its expert, the input rows of its pairs, an output row per pair.
@@ -2085,6 +2337,11 @@ template [[host_name("mm_id_q8_0")]] kernel mm_id_t mm_id<block_q8_0, 2,     deq
 template [[host_name("mm_id_q4_K")]] kernel mm_id_t mm_id<block_q4_K, QK_NL, dequantize_q4_K>;
 template [[host_name("mm_id_q5_K")]] kernel mm_id_t mm_id<block_q5_K, QK_NL, dequantize_q5_K>;
 template [[host_name("mm_id_q6_K")]] kernel mm_id_t mm_id<block_q6_K, QK_NL, dequantize_q6_K>;
+template [[host_name("mm_id_q5_0")]] kernel mm_id_t mm_id<block_q5_0, 2,     dequantize_q5_0>;
+template [[host_name("mm_id_q2_0")]] kernel mm_id_t mm_id<block_q2_0, 4,     dequantize_q2_0>;
+template [[host_name("mm_id_q3_K")]] kernel mm_id_t mm_id<block_q3_K, QK_NL, dequantize_q3_K>;
+template [[host_name("mm_id_iq4_nl")]] kernel mm_id_t mm_id<block_iq4_nl, 2, dequantize_iq4_nl>;
+template [[host_name("mm_id_iq4_xs")]] kernel mm_id_t mm_id<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
 
 struct CombineArgs { int n_embd; int k; int shared; };
 

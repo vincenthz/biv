@@ -19,6 +19,7 @@ Models architecture supported:
 * qwen35moe (supported Qwen3.6-35B-A3B)
 * flint
 * inkling2_loop (supported Inkling-2-Mini)
+* qwen4exp (supported Qwen3.8-Flash-Next GSQ-RCO; Metal and CPU)
 
 Note: It might support other models that use those model architectures.
 
@@ -116,8 +117,10 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-Q8_0.gguf   # :Q8_0, 29 GB
 
 Other quants are files of the same repo (`hf download unsloth/Qwen3.8-27B-GGUF
 --dry-run` lists them); `-m hf.co/unsloth/Qwen3.8-27B-GGUF:<quant>` picks one.
-The kernels cover F32, F16, BF16, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K and Q6_K; files
-with other types (IQ*, Q2_K, Q3_K, Q5_0, Q5_1) don't load.
+The CPU and Metal kernels cover F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q2_0,
+Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS (CUDA: not yet Q5_0, Q2_0, Q3_K and
+the IQ types); files with other types (Q2_K, Q5_1, the other IQ types) don't
+load.
 
 Qwen3.5 dense models have the same architecture. Qwen3.5 4B runs on Metal and the
 CPU, at about 67 tokens/s on an M2 Max (Q8_0):
@@ -181,6 +184,41 @@ from the next one (`/reset`). Its GGUF has no MTP head. Its tokenizer is o200k's
 `ignore_merges`, following Hugging Face `tokenizers` too: llama.cpp's matcher
 differs on words where a non-ASCII upper case letter meets a letter of the
 other case, and on `'ſ`.
+
+Qwen3.8-Flash-Next, as
+[GSQ-RCO Strata](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF)
+quantized it (`qwen4exp`: 48 layers over 4 parallel residual streams mixed by
+hyper-connections; gated delta-net layers and, every fourth, gated attention
+whose tokens past 2048 positions attend only to the 512 best scored pools of 4
+positions (QSA); 512 experts, 10 per token, plus a gated shared expert; hashed
+2- and 3-gram embeddings added by layer 1), runs on Metal and the CPU. Its
+Q2_0 files (61.9 GB) decode at about 35 tokens/s on an M2 Max (32 at 2k
+positions) and prefill at about 430 tokens/s, as llama.cpp does; about 10
+tokens/s on the CPU:
+
+```sh
+hf download alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF --include "*Q2_0*"
+./target/release/biv -m hf.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF:Q2_0
+```
+
+Its n-gram table (28.8 GB) stays in host memory, mapped from the file, a few
+rows read per token; the other weights (37 GB) go to the GPU. Its chat template
+is Qwen3.8's; its GGUF has no MTP head.
+
+Control vectors steer the residual stream after each layer, as llama.cpp's do
+(every model but Inkling-2-Mini, on Metal and the CPU):
+`--control-vector <file>[:<scale>]` (repeated, the directions are summed),
+`--control-vector-mode add|project` (`project` subtracts `|d| (h·v) v`,
+`v = d/|d|`: the component along `v` at scale 1) and
+`--control-vector-layer-range <first> <last>`. The Strata repository ships a
+refusal direction, meant to be projected out of layers 4 to 44:
+
+```sh
+CV=$(hf download alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF \
+  Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf)
+./target/release/biv -m hf.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF:Q2_0 \
+  --control-vector $CV:1.0 --control-vector-mode project --control-vector-layer-range 4 44
+```
 
 Decoding is speculative by default: the model's MTP head drafts the next tokens
 (4 on Metal, 1 on the CPU), and the trunk checks them in the same pass as the
@@ -307,12 +345,15 @@ time either way (cpuid). Its features:
 | `engine/src/math.rs` | libm float functions without `std` |
 | `engine/src/model.rs` | the `qwen35` / `qwen35moe` / `flint` graphs: port of llama.cpp `src/models/qwen35.cpp`, `qwen35moe.cpp`, `delta-net-base.cpp` and `flint.cpp`; expert routing; sliding windows; MTP drafting |
 | `engine/src/model/inkling.rs` | the `inkling2_loop` graph: port of llama.cpp `src/models/inkling2.cpp` and `inkling2-loop.cpp`; depth mixes over the blocks, the looped core's controllers, short convs, relative position attention, SITU experts |
+| `engine/src/model/qwen4exp.rs` | the `qwen4exp` graph: port of llama.cpp `src/models/qwen4exp.cpp`; hyper-connection mixes over 4 residual streams, QSA pool scoring and top-k selection, the layer-1 n-gram embeddings and their dilated conv |
+| `engine/src/control.rs` | control vectors (`controlvector` GGUFs), add and project modes |
 | `engine/src/model/inkling/cpu.rs` | its CPU passes: tiled matmuls, the threads kept busy between the parallel loops of short passes |
 | `engine/src/memory.rs` | memory of a model and its sessions: estimated from the GGUF alone (`Footprint`), or reported by engines and sessions |
 | `engine/src/engine.rs` | `Engine` / `Session` / `Batch` traits shared by the backends (draft / verify / keep for speculative decoding); CPU implementation; sequential batches |
 | `engine/src/batch.rs` | continuous batching: the scheduler, and the `Engine` handle whose sessions it serves |
 | `engine/src/metal/mod.rs` | Metal backend: no-copy weight buffers, per-sequence KV/recurrent state, one command buffer per forward pass of one or more sequences, on a concurrent encoder |
 | `engine/src/metal/kernels.metal` | matvec / simdgroup matmul for each quant type (from ggml-metal), fused norm, rope, split-K (decode) and flash (prefill) attention, conv and gated delta-net kernels, expert routing and sorting, the matmul / matvec over each expert's tokens, and the matvec per (token, expert) pair of decode steps |
+| `engine/src/metal/qwen4exp.rs`, `qwen4exp.metal` | `qwen4exp` on Metal: its passes, slots and kernels (hyper-connection norm / mix / combine, QSA pooling, scoring, radix top-k and attention over the selected positions, n-gram gates and conv, control vectors) |
 | `engine/src/metal/inkling.rs`, `inkling.metal` | `inkling2_loop` on Metal: its passes, slots and kernels (depth mix, controllers, convs, split-K and flash attention with relative positions, fused q8_0 expert matvecs) |
 | `engine/src/cuda/mod.rs` | CUDA backend: weight placement (device, then mapped host memory), per-sequence KV/recurrent state, the kernel launches of a forward pass |
 | `engine/src/cuda/kernels.cu` | matvec / matmul per quant type (32-value units dequantized per lane), the same over each expert's pairs, norm, rope + cache write, attention (online softmax, sinks, rings), conv and gated delta-net, expert routing, sorting and combining |
@@ -555,6 +596,11 @@ decode of 128 tokens and a prompt of 512, in tok/s:
 | Qwen3.5 4B Q8_0 | 66.9–67.8 | 65.2 | 1229–1231 | 1256 |
 | Qwen3.8 27B Q4_1 | 18.8 | 17.3–17.7 | 197 | 192–201 |
 | Qwen3.6 35B-A3B Q8_0 | 65.8–66.3 | 63.6–63.9 | 1289–1303 | 1285–1290 |
+| Qwen3.8 Flash Next GSQ-RCO Q2_0 | 33–36 | 34.7 | 432 | 431 |
+| same, at 2048 positions | 32–33 | 32.1 | | |
+
+(Qwen3.8 Flash Next: llama.cpp master of December 2026, which has
+`qwen4exp`, decode of 64 and 32 tokens.)
 
 What it took on Metal: a Q8_0 matvec (without one, a decode step multiplied
 Q8_0 weights in the `mmv` kernel, of 8 columns, for 1) and a matvec per
@@ -567,10 +613,21 @@ projections of a layer's input, the gate and up of a feed-forward, the router
 and the shared expert). Passes of 256 tokens prefill slower: 1152 tok/s on the
 35B-A3B, 1189 on the 4B.
 
+For Qwen3.8 Flash Next, decode took fused kernels for the hyper-connection
+mixes (a row of the 10240-wide down projection per threadgroup, the norm's
+sums gathered in the same pass), a Q2_0 matvec of 4 rows per simdgroup (the
+experts' matvecs had read 74 GB/s), and split-K attention over the positions QSA selects,
+so the 12 query heads of a kv head read each row once (27.8 to 32.5 tok/s at
+2k positions).
+
 On the CPU llama.cpp is ahead. It repacks Q8_0 and Q4_0 weights at load into
 blocks of 4 interleaved rows and multiplies them with i8mm (`smmla`): on the 4B
 (Q8_0) 228 tok/s at prompts against 61, 24.1 at decode against 18.4. Without
-its BLAS backend (Accelerate) it is as fast.
+its BLAS backend (Accelerate) it is as fast. For the mixtures of experts, a
+pass of up to 3 tokens runs the experts of each token in two parallel loops
+(their gate and up rows, then their down rows) rather than four loops per
+expert, with the same results: Qwen3.6 35B-A3B decodes at 21 tok/s on the CPU
+(9.2 before), Qwen3.8 Flash Next at 9.7 (4.3; llama.cpp 8.2).
 
 BF16 on Metal decodes at about 7.4 tok/s without drafts, which means reading
 about 400 GB/s of weights, close to the memory bandwidth, and 10.6–11.1 tok/s

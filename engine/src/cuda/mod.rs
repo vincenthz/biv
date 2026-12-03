@@ -39,11 +39,12 @@ const CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.cubin"));
 const ARCH: &str = env!("BIV_CUDA_ARCH");
 
 /// Whether the engine runs the model: all but the `inkling2_loop` models
-/// whose geometry the kernels don't take
+/// whose geometry the kernels don't take, and `qwen4exp` (CPU only for now)
 pub(crate) fn supports(c: &Config) -> bool {
-    c.inkling
-        .as_ref()
-        .is_none_or(|ink| inkling::check(c, ink).is_ok())
+    c.qwen4exp.is_none()
+        && c.inkling
+            .as_ref()
+            .is_none_or(|ink| inkling::check(c, ink).is_ok())
 }
 
 /// Device memory [`CudaEngine::new`] leaves for the sessions
@@ -838,6 +839,12 @@ impl<'m> CudaEngine<'m> {
         let c = &model.cfg;
         if let Some(ink) = &c.inkling {
             inkling::check(c, ink)?;
+        }
+        if c.qwen4exp.is_some() {
+            return Err(backend("cuda: qwen4exp runs on the cpu only for now"));
+        }
+        if model.control.is_some() {
+            return Err(backend("cuda: control vectors run on the cpu only for now"));
         }
         if c.recurrent.contains(&true) && (c.ssm_state != SD || c.conv_kernel != 4) {
             return Err(backend(

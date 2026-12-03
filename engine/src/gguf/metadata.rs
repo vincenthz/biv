@@ -212,6 +212,10 @@ node! {
         /// take, and its `loop.*` keys have no field (`loop` is a keyword):
         /// both are in `extra`, read with [`Gguf::get`](super::Gguf::get)
         inkling2_loop: Hparams,
+        /// the hyperparameters of the `qwen4exp` architecture (Qwen3.8 Flash
+        /// Next): `qwen35moe`'s, with hyper-connections, the indexer of the
+        /// sparse attention and the n-gram embeddings
+        qwen4exp: Hparams,
         tokenizer: Tokenizer,
         split: Split,
     }
@@ -285,6 +289,40 @@ node! {
         attn_res: AttnRes,
         activation: Activation,
         shortconv: Shortconv,
+
+        /// parallel residual streams and the rank of their mixers' gates
+        /// (`qwen4exp`)
+        hyper_connection: HyperConnection,
+        /// the n-gram hash embeddings (`qwen4exp`)
+        ple: Ple,
+        /// floats per head of an n-gram embedding (`qwen4exp`)
+        embedding_length_per_layer_input: Option<u64>,
+    }
+
+    /// the hyper-connections of `qwen4exp`
+    pub struct HyperConnection {
+        /// residual streams
+        count: Option<u64>,
+        /// width of the gate's bottleneck
+        low_rank: Option<u64>,
+    }
+
+    /// the n-gram hash embeddings of `qwen4exp`: each token gathers
+    /// `(ngram_size - 1) * heads_per_ngram` rows of one table, a row per
+    /// hash of each of its n-grams, added to the streams of `layers`
+    pub struct Ple {
+        layers: Option<Vec<u64>>,
+        ngram_size: Option<u64>,
+        heads_per_ngram: Option<u64>,
+        conv_kernel: Option<u64>,
+        /// the token that cuts the n-grams, and stands for missing ones
+        eos_token_id: Option<u64>,
+        image_token_id: Option<u64>,
+        /// a multiplier per n-gram position
+        layer_multipliers: Option<Vec<u64>>,
+        /// per head, its first row in the table, and its rows
+        head_offsets: Option<Vec<u64>>,
+        head_vocab_sizes: Option<Vec<u64>>,
     }
 
     /// the depth mixes of block outputs (`inkling2_loop`)
@@ -336,6 +374,20 @@ node! {
         /// (pos + 1) / floor))` (`inkling2_loop`)
         log_scale_floor: Option<u64>,
         log_scale_alpha: Option<f32>,
+
+        /// the indexer of the sparse attention (`qwen4exp`)
+        indexer: Indexer,
+        /// per layer, positions per pooled key of its indexer, 0 for dense
+        /// attention (`qwen4exp`)
+        compress_ratios: Option<Vec<u64>>,
+    }
+
+    /// the indexer of `qwen4exp`'s sparse attention: its query heads, their
+    /// size, and the positions a token attends to at most
+    pub struct Indexer {
+        head_count: Option<u64>,
+        key_length: Option<u64>,
+        top_k: Option<u64>,
     }
 
     pub struct Rope {

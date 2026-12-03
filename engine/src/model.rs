@@ -36,7 +36,9 @@ use crate::tokenizer::TokenId;
 use alloc::collections::VecDeque;
 
 pub(crate) mod inkling;
+pub(crate) mod qwen4exp;
 pub use inkling::InklingConfig;
+pub use qwen4exp::Qwen4ExpConfig;
 
 /// The llama.cpp architecture of a model
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,7 @@ pub enum Arch {
     Qwen35Moe,
     Flint,
     Inkling2Loop,
+    Qwen4Exp,
 }
 
 impl Arch {
@@ -54,6 +57,7 @@ impl Arch {
             Arch::Qwen35Moe => "qwen35moe",
             Arch::Flint => "flint",
             Arch::Inkling2Loop => "inkling2_loop",
+            Arch::Qwen4Exp => "qwen4exp",
         }
     }
 }
@@ -98,6 +102,9 @@ pub struct Config {
     /// the hyperparameters of `inkling2_loop`, whose layers are run by its
     /// own code (`model/inkling.rs`) instead
     pub inkling: Option<InklingConfig>,
+    /// the hyperparameters of `qwen4exp`, whose layers are run by its own
+    /// code (`model/qwen4exp.rs`)
+    pub qwen4exp: Option<Qwen4ExpConfig>,
 }
 
 /// How the router's logits become the experts' probabilities
@@ -135,6 +142,7 @@ impl Config {
             "qwen35" => (Arch::Qwen35, &m.qwen35),
             "qwen35moe" => (Arch::Qwen35Moe, &m.qwen35moe),
             "flint" => (Arch::Flint, &m.flint),
+            "qwen4exp" => (Arch::Qwen4Exp, &m.qwen4exp),
             "inkling2_loop" => return Self::inkling(g),
             _ => return Err(Error::UnsupportedArchitecture(name.into())),
         };
@@ -192,6 +200,7 @@ impl Config {
             moe: None,
             n_dense_lead: 0,
             inkling: None,
+            qwen4exp: None,
         };
 
         if arch == Arch::Flint {
@@ -241,9 +250,11 @@ impl Config {
                 n_ff_exp: need(need!(q, @arch_name, expert_feed_forward_length))?,
                 n_ff_shexp: u(q.expert_shared_feed_forward_length).unwrap_or(0),
                 gating,
-                norm_weights: q.expert_weights_norm.unwrap_or(arch == Arch::Qwen35Moe),
+                norm_weights: q
+                    .expert_weights_norm
+                    .unwrap_or(matches!(arch, Arch::Qwen35Moe | Arch::Qwen4Exp)),
                 weights_scale: q.expert_weights_scale.filter(|&s| s != 0.0).unwrap_or(1.0),
-                shared_gate: arch == Arch::Qwen35Moe,
+                shared_gate: matches!(arch, Arch::Qwen35Moe | Arch::Qwen4Exp),
             });
         }
         // a mixture of experts has no dense feed-forward, but in its leading layers
@@ -251,6 +262,9 @@ impl Config {
             Some(_) if cfg.n_dense_lead == 0 => u(q.feed_forward_length).unwrap_or(0),
             _ => need(need!(q, @arch_name, feed_forward_length))?,
         };
+        if arch == Arch::Qwen4Exp {
+            cfg.qwen4exp = Some(Qwen4ExpConfig::from_gguf(g, &cfg)?);
+        }
         Ok(cfg)
     }
 
@@ -329,6 +343,8 @@ pub(crate) struct DeltaNet<'a> {
     pub(crate) walpha: Weight<'a>,
     pub(crate) norm: Vec<f32>,
     pub(crate) wout: Weight<'a>,
+    /// the output gate is `sigmoid(z)` (`qwen4exp`), not `silu(z)`
+    pub(crate) gate_sigmoid: bool,
 }
 
 pub(crate) enum Mixer<'a> {
@@ -462,6 +478,11 @@ pub struct Model<'a> {
     pub(crate) memory: ModelMemory,
     /// the layers of `inkling2_loop` (then `layers` is empty)
     pub(crate) inkling: Option<Box<inkling::Inkling<'a>>>,
+    /// the layers of `qwen4exp` (then `layers` is empty)
+    pub(crate) qwen4exp: Option<Box<qwen4exp::Qwen4Exp<'a>>>,
+    /// the control vector steering the residual stream, see
+    /// [`Model::set_control_vector`]
+    pub(crate) control: Option<crate::control::ControlVector>,
 }
 
 struct Loader<'g> {
@@ -617,9 +638,28 @@ impl<'g> Loader<'g> {
 
     fn layer(&self, cfg: &Config, i: usize, recurrent: bool) -> Result<Layer<'g>, Error> {
         let l = self;
+        let e = cfg.n_embd;
+        let t = &self.g.tensors;
+        let mixer = self.mixer(cfg, i, recurrent)?;
+        // the norm before the feed-forward, as each architecture names it
+        let post_norm = match cfg.arch {
+            Arch::Flint => tensor!(t, blk[i].ffn_norm.weight),
+            _ => tensor!(t, blk[i].post_attention_norm.weight),
+        };
+        Ok(Layer {
+            attn_norm: l.vec(tensor!(t, blk[i].attn_norm.weight), e)?,
+            post_norm: l.vec(post_norm, e)?,
+            mixer,
+            ffn: l.ffn(cfg, i)?,
+        })
+    }
+
+    /// The token mixer of layer `i`: a delta net, or an attention
+    fn mixer(&self, cfg: &Config, i: usize, recurrent: bool) -> Result<Mixer<'g>, Error> {
+        let l = self;
         let (e, hd) = (cfg.n_embd, cfg.head_dim);
         let t = &self.g.tensors;
-        let mixer = if recurrent {
+        Ok(if recurrent {
             let conv_dim = cfg.conv_dim();
             let d_inner = cfg.d_inner();
             let hv = cfg.ssm_v_heads;
@@ -641,6 +681,7 @@ impl<'g> Loader<'g> {
                 walpha: l.weight(tensor!(t, blk[i].ssm_alpha.weight), e, hv)?,
                 norm: l.vec(tensor!(t, blk[i].ssm_norm.weight), cfg.ssm_state)?,
                 wout: l.weight(tensor!(t, blk[i].ssm_out.weight), d_inner, e)?,
+                gate_sigmoid: cfg.arch == Arch::Qwen4Exp,
             })
         } else {
             let q_rows = if cfg.attn_gate { 2 } else { 1 } * hd * cfg.n_head;
@@ -659,17 +700,6 @@ impl<'g> Loader<'g> {
                 rope: cfg.has_rope(i),
                 window: cfg.is_swa(i).then_some(cfg.sliding_window),
             })
-        };
-        // the norm before the feed-forward, as each architecture names it
-        let post_norm = match cfg.arch {
-            Arch::Flint => tensor!(t, blk[i].ffn_norm.weight),
-            _ => tensor!(t, blk[i].post_attention_norm.weight),
-        };
-        Ok(Layer {
-            attn_norm: l.vec(tensor!(t, blk[i].attn_norm.weight), e)?,
-            post_norm: l.vec(post_norm, e)?,
-            mixer,
-            ffn: l.ffn(cfg, i)?,
         })
     }
 }
@@ -679,6 +709,9 @@ impl<'a> Model<'a> {
         let cfg = Config::from_gguf(g)?;
         if cfg.inkling.is_some() {
             return Self::load_inkling(g, cfg);
+        }
+        if cfg.qwen4exp.is_some() {
+            return Self::load_qwen4exp(g, cfg);
         }
         let l = Loader { g };
         let e = cfg.n_embd;
@@ -723,7 +756,27 @@ impl<'a> Model<'a> {
             mtp,
             inv_freq,
             inkling: None,
+            qwen4exp: None,
+            control: None,
         })
+    }
+
+    /// Steer the residual stream with `control` (or not, with None), on
+    /// the CPU: the GPU engines refuse a model with one. Inkling-2 has none.
+    pub fn set_control_vector(
+        &mut self,
+        control: Option<crate::control::ControlVector>,
+    ) -> Result<(), Error> {
+        if control.is_some() && self.inkling.is_some() {
+            return Err(Error::UnsupportedModel("control vectors on inkling2_loop"));
+        }
+        self.control = control;
+        Ok(())
+    }
+
+    /// The control vector steering the residual stream, if any
+    pub fn control_vector(&self) -> Option<&crate::control::ControlVector> {
+        self.control.as_ref()
     }
 
     /// Whether the model can draft tokens for speculative decoding
@@ -745,6 +798,9 @@ impl<'a> Model<'a> {
     pub fn new_state(&self, context: usize, draft: usize) -> Result<State, Error> {
         if self.inkling.is_some() {
             return self.inkling_state(context, draft);
+        }
+        if self.qwen4exp.is_some() {
+            return self.qwen4exp_state(context, draft);
         }
         let c = &self.cfg;
         let kv_dim = c.kv_dim();
@@ -806,6 +862,8 @@ impl<'a> Model<'a> {
             draft,
             kv_dim,
             window: c.sliding_window,
+            qsa_idx_dim: 0,
+            qsa_kpool: 0,
             mtp,
             verify: None,
         };
@@ -892,17 +950,7 @@ impl<'a> Model<'a> {
         state.n_past = v.pos0 + n;
         // attention caches are truncated by the next pass that appends to them
         for ls in &mut state.layers {
-            if let LayerState::DeltaNet { conv, s, saved } = ls {
-                if n < verified {
-                    (*conv, *s) = saved.swap_remove(n - 1);
-                }
-                saved.clear();
-            } else if let LayerState::Inkling { conv, saved, .. } = ls {
-                if n < verified {
-                    inkling::keep_conv(conv, saved, n, verified);
-                }
-                *saved = Vec::new();
-            }
+            ls.keep(n, verified);
         }
         if let Some(m) = &mut state.mtp {
             let e = self.cfg.n_embd;
@@ -914,6 +962,9 @@ impl<'a> Model<'a> {
     fn run(&self, state: &mut State, tokens: &[TokenId], pass: Pass) -> Vec<Vec<f32>> {
         if let Some(ink) = &self.inkling {
             return self.run_inkling(ink, state, tokens, pass);
+        }
+        if let Some(q4) = &self.qwen4exp {
+            return self.run_qwen4exp(q4, state, tokens, pass);
         }
         let c = &self.cfg;
         let n = tokens.len();
@@ -946,8 +997,11 @@ impl<'a> Model<'a> {
                 .dequantize_row(tok as usize, &mut x[t * e..(t + 1) * e]);
         }
         let save = pass == Pass::Verify;
-        for (layer, ls) in self.layers.iter().zip(state.layers.iter_mut()) {
+        for (i, (layer, ls)) in self.layers.iter().zip(state.layers.iter_mut()).enumerate() {
             self.layer(layer, ls, &mut x, n, pos0, save);
+            if let Some(cv) = &self.control {
+                cv.apply(i, &mut x);
+            }
         }
         state.n_past += n;
 
@@ -999,10 +1053,10 @@ impl<'a> Model<'a> {
                 let kv_dim = c.kv_dim();
                 k.truncate(pos0 * kv_dim);
                 v.truncate(pos0 * kv_dim);
-                self.attention(a, &h, n, pos0, Cache::Full { k, v })
+                self.attention(a, &h, n, pos0, Cache::Full { k, v }, None)
             }
             (Mixer::Attention(a), LayerState::Window { k, v, ring }) => {
-                self.attention(a, &h, n, pos0, Cache::Ring { k, v, ring: *ring })
+                self.attention(a, &h, n, pos0, Cache::Ring { k, v, ring: *ring }, None)
             }
             (Mixer::DeltaNet(d), LayerState::DeltaNet { conv, s, saved }) => {
                 self.delta_net(d, &h, n, conv, s, save.then_some(saved))
@@ -1097,6 +1151,20 @@ impl<'a> Model<'a> {
                 routed[i].push((t, w));
             }
         }
+        // a few tokens, each on its own: an expert then meets fewer than 4
+        // rows, whose products `matmul` takes one at a time as these do
+        if n <= MOE_TOKEN_MAX {
+            let mut out = Vec::with_capacity(n * e);
+            for t in 0..n {
+                let sel: Vec<(usize, f32)> = routed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| p.iter().find(|&&(u, _)| u == t).map(|&(_, w)| (i, w)))
+                    .collect();
+                out.extend(moe_token(m, &h[t * e..(t + 1) * e], &sel, e));
+            }
+            return out;
+        }
         let mut out = vec![0.0f32; n * e];
         for (i, pairs) in routed.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
             let mut x = Vec::with_capacity(pairs.len() * e);
@@ -1128,6 +1196,9 @@ impl<'a> Model<'a> {
         out
     }
 
+    /// With `select`, token `t` of the pass attends to the positions
+    /// `select[t]` only (in increasing order, its own the last), not to all
+    /// those before it
     fn attention(
         &self,
         a: &Attention<'_>,
@@ -1135,6 +1206,7 @@ impl<'a> Model<'a> {
         n: usize,
         n_past: usize,
         cache: Cache<'_>,
+        select: Option<&[Vec<usize>]>,
     ) -> Vec<f32> {
         let c = &self.cfg;
         let hd = c.head_dim;
@@ -1201,22 +1273,35 @@ impl<'a> Model<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let group = c.n_head / c.n_head_kv;
         let mut out = vec![0.0f32; n * c.n_head * hd];
-        out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
-            let (t, head) = (i / c.n_head, i % c.n_head);
-            let kvh = head / group;
-            let n_ctx = n_past + t + 1; // causal
-            let lo = a.window.map_or(0, |w| n_ctx.saturating_sub(w));
-            let qh = &q[i * hd..(i + 1) * hd];
-            let mut scores: Vec<f32> = (lo..n_ctx)
-                .map(|p| quant::dot_f32(qh, &k_at(p)[kvh * hd..][..hd]) * scale)
+        // the softmax of a query over the keys of `positions`, times their values
+        let attend = |o: &mut [f32],
+                      qh: &[f32],
+                      kvh: usize,
+                      head: usize,
+                      positions: &mut dyn Iterator<Item = usize>| {
+            let positions: Vec<usize> = positions.collect();
+            let mut scores: Vec<f32> = positions
+                .iter()
+                .map(|&p| quant::dot_f32(qh, &k_at(p)[kvh * hd..][..hd]) * scale)
                 .collect();
             match &a.sinks {
                 Some(s) => ops::softmax_with_sink(&mut scores, s[head]),
                 None => ops::softmax(&mut scores),
             }
             o.fill(0.0);
-            for (p, &w) in (lo..n_ctx).zip(&scores) {
+            for (&p, &w) in positions.iter().zip(&scores) {
                 quant::axpy(o, w, &v_at(p)[kvh * hd..][..hd]);
+            }
+        };
+        out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
+            let (t, head) = (i / c.n_head, i % c.n_head);
+            let kvh = head / group;
+            let n_ctx = n_past + t + 1; // causal
+            let lo = a.window.map_or(0, |w| n_ctx.saturating_sub(w));
+            let qh = &q[i * hd..(i + 1) * hd];
+            match select {
+                Some(sel) => attend(o, qh, kvh, head, &mut sel[t].iter().copied()),
+                None => attend(o, qh, kvh, head, &mut (lo..n_ctx)),
             }
             if let Some(gate) = &gate {
                 for (o, g) in o.iter_mut().zip(&gate[i * hd..(i + 1) * hd]) {
@@ -1383,15 +1468,95 @@ impl<'a> Model<'a> {
             }
         }
 
-        // gated rms norm: norm(o) * silu(z), per head
+        // gated rms norm: norm(o) * silu(z) (or sigmoid(z)), per head
         ops::rms_norm(&mut o, &d.norm, c.eps);
-        o.iter_mut().zip(&z).for_each(|(o, z)| *o *= ops::silu(*z));
+        match d.gate_sigmoid {
+            true => o
+                .iter_mut()
+                .zip(&z)
+                .for_each(|(o, z)| *o *= ops::sigmoid(*z)),
+            false => o.iter_mut().zip(&z).for_each(|(o, z)| *o *= ops::silu(*z)),
+        }
 
         matmul_new(&d.wout, &Input::new(&o, n))
     }
 }
 
 /// `down(silu(gate x) * up x)`
+/// The experts `sel` (ids in increasing order, with their weights) and the
+/// shared expert of one token `h`, as [`Model::moe`] computes them, in two
+/// parallel loops rather than four per expert: the gate and up rows of
+/// every expert, then their down rows. Each value is the same dot product,
+/// and the experts are summed in the same order, so the result is the same.
+fn moe_token(m: &Moe<'_>, h: &[f32], sel: &[(usize, f32)], e: usize) -> Vec<f32> {
+    // the experts' matrices, then the shared expert's
+    let mut ffns: Vec<[Weight<'_>; 3]> = sel
+        .iter()
+        .map(|&(i, _)| [m.gate.expert(i), m.up.expert(i), m.down.expert(i)])
+        .collect();
+    if let Some(s) = &m.shared {
+        ffns.push([s.gate, s.up, s.down]);
+    }
+    let hq = quant::Q8Act::quantize(h);
+    // the hidden rows of each, `silu(gate h) * up h`
+    let mut off = Vec::with_capacity(ffns.len() + 1);
+    off.push(0);
+    for f in &ffns {
+        off.push(off.last().unwrap() + f[0].rows);
+    }
+    let which = |at: &[usize], j: usize| at.partition_point(|&o| o <= j) - 1;
+    const CHUNK: usize = 16;
+    let mut act = vec![0.0f32; *off.last().unwrap()];
+    act.par_chunks_mut(CHUNK).enumerate().for_each(|(c, out)| {
+        for (i, a) in out.iter_mut().enumerate() {
+            let j = c * CHUNK + i;
+            let f = which(&off, j);
+            let [gate, up, _] = &ffns[f];
+            let r = j - off[f];
+            let g = quant::dot(gate.ty, gate.row(r), h, act_q(gate, &hq));
+            let u = quant::dot(up.ty, up.row(r), h, act_q(up, &hq));
+            *a = ops::silu(g) * u;
+        }
+    });
+    let aq: Vec<quant::Q8Act> = (0..ffns.len())
+        .map(|f| quant::Q8Act::quantize(&act[off[f]..off[f + 1]]))
+        .collect();
+    // their outputs, `[ffn][e]`
+    let mut ys = vec![0.0f32; ffns.len() * e];
+    ys.par_chunks_mut(CHUNK).enumerate().for_each(|(c, out)| {
+        for (i, y) in out.iter_mut().enumerate() {
+            let (f, r) = ((c * CHUNK + i) / e, (c * CHUNK + i) % e);
+            let down = &ffns[f][2];
+            let a = &act[off[f]..off[f + 1]];
+            *y = quant::dot(down.ty, down.row(r), a, act_q(down, &aq[f]));
+        }
+    });
+    let mut out = vec![0.0f32; e];
+    for (&(_, w), y) in sel.iter().zip(ys.chunks_exact(e)) {
+        quant::axpy(&mut out, w, y);
+    }
+    if let Some(s) = &m.shared {
+        let y = &ys[sel.len() * e..];
+        match &s.gate_inp {
+            Some(gi) => {
+                let g = quant::dot(gi.ty, gi.row(0), h, act_q(gi, &hq));
+                quant::axpy(&mut out, ops::sigmoid(g), y);
+            }
+            None => ops::add_inplace(&mut out, y),
+        }
+    }
+    out
+}
+
+/// Passes of up to this many tokens run the experts of each token with
+/// [`moe_token`]
+const MOE_TOKEN_MAX: usize = 3;
+
+/// The quantized activations of `q` for `w`, if its dot products take them
+fn act_q<'q>(w: &Weight<'_>, q: &'q quant::Q8Act) -> Option<quant::Q8Slice<'q>> {
+    (!w.ty.uses_f32_act()).then(|| q.slice(0, w.cols))
+}
+
 fn dense_ffn(gate: &Weight<'_>, up: &Weight<'_>, down: &Weight<'_>, input: &Input<'_>) -> Vec<f32> {
     let mut g = matmul_new(gate, input);
     let u = matmul_new(up, input);
@@ -1425,6 +1590,24 @@ enum LayerState {
     Inkling {
         kv: Box<LayerState>,
         conv: Vec<f32>,
+        saved: Vec<f32>,
+    },
+    /// a sparse attention layer of `qwen4exp`: its kv caches (`Attention`),
+    /// the raw keys of its indexer, a row per position, and the pooled keys,
+    /// a row per complete block of positions, see `qwen4exp::qsa_select`
+    Qsa {
+        kv: Box<LayerState>,
+        idx: Vec<f32>,
+        pooled: Vec<f32>,
+    },
+    /// the layer of `qwen4exp` that adds the n-gram embeddings: its delta
+    /// net (`DeltaNet`), the conv history `[hist][channels]`, the tokens of
+    /// the sequence, and the conv inputs of a verify pass,
+    /// `[hist + n][channels]`
+    Ple {
+        inner: Box<LayerState>,
+        conv: Vec<f32>,
+        tokens: Vec<TokenId>,
         saved: Vec<f32>,
     },
 }
@@ -1582,6 +1765,10 @@ pub struct State {
     kv_dim: usize,
     /// positions of a sliding window
     window: usize,
+    /// floats per position of a sparse attention's indexer keys, and
+    /// positions per pooled key (`qwen4exp`, else 0)
+    qsa_idx_dim: usize,
+    qsa_kpool: usize,
     mtp: Option<MtpState>,
     verify: Option<Verify>,
 }
@@ -1592,11 +1779,29 @@ impl State {
     pub fn memory(&self) -> SessionMemory {
         let mut m = SessionMemory::default();
         for ls in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.kv)) {
-            // a slot of `inkling2_loop`: its conv state, and its caches as a layer's
+            // a slot of `inkling2_loop`: its conv state, and its caches as a
+            // layer's; the extra caches of the layers of `qwen4exp`
             let ls = match ls {
                 LayerState::Inkling { kv, conv, .. } => {
                     m.recurrent += 4 * conv.len();
                     &**kv
+                }
+                LayerState::Qsa { kv, idx, pooled } => {
+                    m.kv += 4 * (idx.capacity() + pooled.capacity());
+                    m.kv_per_token +=
+                        qwen4exp::qsa_bytes_per_token(self.qsa_idx_dim, self.qsa_kpool);
+                    &**kv
+                }
+                LayerState::Ple {
+                    inner,
+                    conv,
+                    tokens,
+                    ..
+                } => {
+                    m.recurrent += 4 * conv.len();
+                    m.kv += 4 * tokens.capacity();
+                    m.kv_per_token += 4;
+                    &**inner
                 }
                 ls => ls,
             };
@@ -1608,7 +1813,9 @@ impl State {
                 // a fixed size, as a recurrent state
                 LayerState::Window { k, v, .. } => m.recurrent += 4 * (k.len() + v.len()),
                 LayerState::DeltaNet { conv, s, .. } => m.recurrent += 4 * (conv.len() + s.len()),
-                LayerState::Inkling { .. } => unreachable!("a slot in a slot"),
+                LayerState::Inkling { .. } | LayerState::Qsa { .. } | LayerState::Ple { .. } => {
+                    unreachable!("a slot in a slot")
+                }
             }
         }
         if let Some(mtp) = &self.mtp {
@@ -1618,17 +1825,25 @@ impl State {
         m
     }
 
+    /// (indexer floats per position, positions per pooled key) of the sparse
+    /// attention layers
+    fn qsa(&self) -> (usize, usize) {
+        (self.qsa_idx_dim, self.qsa_kpool)
+    }
+
     /// A copy of the state: the kv caches of the `n_past` tokens, the delta net states
     pub fn snapshot(&self) -> Result<StateSnapshot, Error> {
         assert!(self.verify.is_none(), "snapshot between verify and keep");
         let layers = self
             .layers
             .iter()
-            .map(|ls| ls.snapshot(self.n_past, self.kv_dim, self.window))
+            .map(|ls| ls.snapshot(self.n_past, self.kv_dim, self.window, self.qsa()))
             .collect::<Result<_, _>>()?;
         let mtp = match &self.mtp {
             Some(m) => Some(MtpSnapshot {
-                kv: m.kv.snapshot(m.rows, self.kv_dim, self.window)?,
+                kv: m
+                    .kv
+                    .snapshot(m.rows, self.kv_dim, self.window, self.qsa())?,
                 rows: m.rows,
                 last: copied(&m.last)?,
             }),
@@ -1647,16 +1862,16 @@ impl State {
         if snap.n_past > self.context {
             return Err(Error::Snapshot("more tokens than the context holds"));
         }
-        let (n_past, kv_dim, window) = (snap.n_past, self.kv_dim, self.window);
+        let (n_past, kv_dim, window, qsa) = (snap.n_past, self.kv_dim, self.window, self.qsa());
         let fits = self.layers.len() == snap.layers.len()
             && self
                 .layers
                 .iter()
                 .zip(&snap.layers)
-                .all(|(ls, s)| ls.fits(s, n_past, kv_dim, window))
+                .all(|(ls, s)| ls.fits(s, n_past, kv_dim, window, qsa))
             && match (&self.mtp, &snap.mtp) {
                 (Some(m), Some(s)) => {
-                    m.kv.fits(&s.kv, s.rows, kv_dim, window) && m.last.len() == s.last.len()
+                    m.kv.fits(&s.kv, s.rows, kv_dim, window, qsa) && m.last.len() == s.last.len()
                 }
                 (Some(_), None) => {
                     return Err(Error::Snapshot("no MTP history, for a drafting session"));
@@ -1715,11 +1930,27 @@ enum LayerSnapshot {
         kv: Box<LayerSnapshot>,
         conv: Vec<f32>,
     },
+    Qsa {
+        kv: Box<LayerSnapshot>,
+        idx: Vec<f32>,
+        pooled: Vec<f32>,
+    },
+    Ple {
+        inner: Box<LayerSnapshot>,
+        conv: Vec<f32>,
+        tokens: Vec<TokenId>,
+    },
 }
 
 impl LayerSnapshot {
     fn bytes(&self) -> usize {
         match self {
+            LayerSnapshot::Qsa { kv, idx, pooled } => kv.bytes() + 4 * (idx.len() + pooled.len()),
+            LayerSnapshot::Ple {
+                inner,
+                conv,
+                tokens,
+            } => inner.bytes() + 4 * (conv.len() + tokens.len()),
             LayerSnapshot::Attention { k, v } | LayerSnapshot::Window { k, v } => {
                 4 * (k.len() + v.len())
             }
@@ -1748,6 +1979,37 @@ fn window_rows(n_past: usize, window: usize) -> usize {
 }
 
 impl LayerState {
+    /// Keep the first `n` tokens of the `verified` of a verify pass: the
+    /// recurrent states after the `n`th (the caches are truncated by the
+    /// next pass)
+    fn keep(&mut self, n: usize, verified: usize) {
+        match self {
+            LayerState::DeltaNet { conv, s, saved } => {
+                if n < verified {
+                    (*conv, *s) = saved.swap_remove(n - 1);
+                }
+                saved.clear();
+            }
+            LayerState::Inkling { conv, saved, .. } => {
+                if n < verified {
+                    inkling::keep_conv(conv, saved, n, verified);
+                }
+                *saved = Vec::new();
+            }
+            LayerState::Qsa { kv, .. } => kv.keep(n, verified),
+            LayerState::Ple {
+                inner, conv, saved, ..
+            } => {
+                if n < verified {
+                    inkling::keep_conv(conv, saved, n, verified);
+                }
+                *saved = Vec::new();
+                inner.keep(n, verified);
+            }
+            LayerState::Attention { .. } | LayerState::Window { .. } => {}
+        }
+    }
+
     /// The state after `n_past` tokens of `kv_dim` floats a row: the caches'
     /// first rows (they may hold more, left over from rejected tokens), or
     /// the rows a sliding window still sees
@@ -1756,9 +2018,28 @@ impl LayerState {
         n_past: usize,
         kv_dim: usize,
         window: usize,
+        qsa: (usize, usize),
     ) -> Result<LayerSnapshot, Error> {
         let kv = n_past * kv_dim;
         Ok(match self {
+            LayerState::Qsa { kv, idx, pooled } => {
+                let (idx_dim, kpool) = qsa;
+                LayerSnapshot::Qsa {
+                    kv: Box::new(kv.snapshot(n_past, kv_dim, window, qsa)?),
+                    idx: copied(&idx[..n_past * idx_dim])?,
+                    pooled: copied(&pooled[..n_past / kpool * idx_dim])?,
+                }
+            }
+            LayerState::Ple {
+                inner,
+                conv,
+                tokens,
+                ..
+            } => LayerSnapshot::Ple {
+                inner: Box::new(inner.snapshot(n_past, kv_dim, window, qsa)?),
+                conv: copied(conv)?,
+                tokens: tokens[..n_past].to_vec(),
+            },
             LayerState::Attention { k, v } => LayerSnapshot::Attention {
                 k: copied(&k[..kv])?,
                 v: copied(&v[..kv])?,
@@ -1782,15 +2063,55 @@ impl LayerState {
                 s: copied(s)?,
             },
             LayerState::Inkling { kv, conv, .. } => LayerSnapshot::Inkling {
-                kv: Box::new(kv.snapshot(n_past, kv_dim, window)?),
+                kv: Box::new(kv.snapshot(n_past, kv_dim, window, qsa)?),
                 conv: copied(conv)?,
             },
         })
     }
 
     /// Whether `snap` is a state of this layer after `n_past` tokens
-    fn fits(&self, snap: &LayerSnapshot, n_past: usize, kv_dim: usize, window: usize) -> bool {
+    fn fits(
+        &self,
+        snap: &LayerSnapshot,
+        n_past: usize,
+        kv_dim: usize,
+        window: usize,
+        qsa: (usize, usize),
+    ) -> bool {
         match (self, snap) {
+            (
+                LayerState::Qsa { kv, idx, pooled },
+                LayerSnapshot::Qsa {
+                    kv: sk,
+                    idx: si,
+                    pooled: sp,
+                },
+            ) => {
+                let (idx_dim, kpool) = qsa;
+                si.len() == n_past * idx_dim
+                    && si.len() <= idx.capacity()
+                    && sp.len() == n_past / kpool * idx_dim
+                    && sp.len() <= pooled.capacity()
+                    && kv.fits(sk, n_past, kv_dim, window, qsa)
+            }
+            (
+                LayerState::Ple {
+                    inner,
+                    conv,
+                    tokens,
+                    ..
+                },
+                LayerSnapshot::Ple {
+                    inner: si,
+                    conv: sc,
+                    tokens: st,
+                },
+            ) => {
+                conv.len() == sc.len()
+                    && st.len() == n_past
+                    && n_past <= tokens.capacity()
+                    && inner.fits(si, n_past, kv_dim, window, qsa)
+            }
             (LayerState::Attention { k, .. }, LayerSnapshot::Attention { k: sk, .. }) => {
                 let kv = n_past * kv_dim;
                 sk.len() == kv && kv <= k.capacity()
@@ -1803,7 +2124,7 @@ impl LayerState {
                 conv.len() == sc.len() && s.len() == ss.len()
             }
             (LayerState::Inkling { kv, conv, .. }, LayerSnapshot::Inkling { kv: sk, conv: sc }) => {
-                conv.len() == sc.len() && kv.fits(sk, n_past, kv_dim, window)
+                conv.len() == sc.len() && kv.fits(sk, n_past, kv_dim, window, qsa)
             }
             _ => false,
         }
@@ -1812,6 +2133,39 @@ impl LayerState {
     /// Copy `snap`, which [`LayerState::fits`]; within capacity, the caches don't reallocate
     fn restore(&mut self, snap: &LayerSnapshot, n_past: usize, kv_dim: usize) {
         match (self, snap) {
+            (
+                LayerState::Qsa { kv, idx, pooled },
+                LayerSnapshot::Qsa {
+                    kv: sk,
+                    idx: si,
+                    pooled: sp,
+                },
+            ) => {
+                kv.restore(sk, n_past, kv_dim);
+                idx.clear();
+                idx.extend_from_slice(si);
+                pooled.clear();
+                pooled.extend_from_slice(sp);
+            }
+            (
+                LayerState::Ple {
+                    inner,
+                    conv,
+                    tokens,
+                    saved,
+                },
+                LayerSnapshot::Ple {
+                    inner: si,
+                    conv: sc,
+                    tokens: st,
+                },
+            ) => {
+                inner.restore(si, n_past, kv_dim);
+                conv.copy_from_slice(sc);
+                tokens.clear();
+                tokens.extend_from_slice(st);
+                *saved = Vec::new();
+            }
             (LayerState::Attention { k, v }, LayerSnapshot::Attention { k: sk, v: sv }) => {
                 k.clear();
                 k.extend_from_slice(sk);

@@ -538,6 +538,7 @@ impl Seq {
             n_past: 0,
             memory,
             ink: states,
+            q4: None,
         })
     }
 
@@ -1932,6 +1933,7 @@ mod tests {
                 shared_gate: false,
             }),
             n_dense_lead: 0,
+            qwen4exp: None,
             inkling: Some(mini()),
         }
     }

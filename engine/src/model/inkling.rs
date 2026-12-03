@@ -429,6 +429,7 @@ impl Config {
             moe: Some(moe),
             n_dense_lead: 0,
             inkling: Some(ink),
+            qwen4exp: None,
         })
     }
 }
@@ -876,6 +877,8 @@ impl<'a> Model<'a> {
             mtp: None,
             inv_freq: Vec::new(),
             inkling: Some(Box::new(inkling)),
+            qwen4exp: None,
+            control: None,
         })
     }
 
@@ -916,6 +919,8 @@ impl<'a> Model<'a> {
             draft,
             kv_dim,
             window: c.sliding_window,
+            qsa_idx_dim: 0,
+            qsa_kpool: 0,
             mtp: None,
             verify: None,
         };

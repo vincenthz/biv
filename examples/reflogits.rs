@@ -77,10 +77,16 @@ struct Args {
     all: bool,
     /// the GPU engine, of passes of this many tokens
     gpu: Option<usize>,
+    /// `--control-vector FILE[:SCALE]` (project mode with
+    /// `--control-vector-project`), on layers `--control-vector-layer-range`
+    cvec: Option<(String, f32)>,
+    cvec_project: bool,
+    cvec_range: Option<(usize, usize)>,
 }
 
 const USAGE: &str = "usage: reflogits <gguf> <ref prefix> [--mode prefill|all|token|chunk=N|verify=N] \
-                     [--warm N] [--context N] [--limit N] [--out FILE] [--tsv FILE] [--against PREFIX] [--all] [--gpu [BATCH]]";
+                     [--warm N] [--context N] [--limit N] [--out FILE] [--tsv FILE] [--against PREFIX] [--all] [--gpu [BATCH]] \
+                     [--control-vector FILE[:SCALE] [--control-vector-project] [--control-vector-layer-range A B]]";
 
 fn die(msg: impl std::fmt::Display) -> ! {
     eprintln!("reflogits: {msg}");
@@ -102,6 +108,9 @@ fn args() -> Args {
         against: None,
         all: false,
         gpu: None,
+        cvec: None,
+        cvec_project: false,
+        cvec_range: None,
     };
     let num = |v: Option<String>| -> usize {
         v.and_then(|v| v.parse().ok()).unwrap_or_else(|| die(USAGE))
@@ -119,6 +128,17 @@ fn args() -> Args {
             "--tsv" => a.tsv = Some(it.next().unwrap_or_else(|| die(USAGE))),
             "--against" => a.against = Some(it.next().unwrap_or_else(|| die(USAGE))),
             "--all" => a.all = true,
+            "--control-vector" => {
+                let v = it.next().unwrap_or_else(|| die(USAGE));
+                a.cvec = Some(match v.rsplit_once(':') {
+                    Some((f, sc)) if sc.parse::<f32>().is_ok() => (f.into(), sc.parse().unwrap()),
+                    _ => (v, 1.0),
+                });
+            }
+            "--control-vector-project" => a.cvec_project = true,
+            "--control-vector-layer-range" => {
+                a.cvec_range = Some((num(it.next()), num(it.next())));
+            }
             "--gpu" | "--metal" => {
                 // an optional batch size
                 let batch = it.peek().and_then(|v| v.parse().ok());
@@ -415,7 +435,30 @@ fn main() {
     } else {
         let t = Instant::now();
         let g = biv_cli::open_gguf(&a.model).unwrap_or_else(|e| die(e));
-        let model = Model::load(&g).unwrap_or_else(|e| die(e));
+        let mut model = Model::load(&g).unwrap_or_else(|e| die(e));
+        let cvec_gguf = a
+            .cvec
+            .as_ref()
+            .map(|(f, _)| biv_cli::open_gguf(f).unwrap_or_else(|e| die(e)));
+        if let (Some(cg), Some((_, scale))) = (&cvec_gguf, &a.cvec) {
+            let mode = match a.cvec_project {
+                true => biv::control::ControlMode::Project,
+                false => biv::control::ControlMode::Add,
+            };
+            let cv = biv::control::ControlVector::from_ggufs(
+                &[(cg, *scale)],
+                model.cfg.n_layer,
+                model.cfg.n_embd,
+                mode,
+                a.cvec_range,
+            )
+            .unwrap_or_else(|e| die(e));
+            eprintln!("control vector: {} layers steered", cv.steered());
+            model
+                .set_control_vector(Some(cv))
+                .unwrap_or_else(|e| die(e));
+        }
+        let model = model;
         let context = a.context.unwrap_or(n).max(n);
         let draft = match mode {
             Mode::Verify(c) => c - 1,
