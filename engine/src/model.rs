@@ -497,18 +497,31 @@ impl<'g> Loader<'g> {
         rows: usize,
     ) -> Result<Weight<'g>, Error> {
         let info = info?;
+        let w = self.rows(Ok(info), cols, rows)?;
+        if !info.ty.has_dot() {
+            return Err(Error::NoKernel {
+                tensor: info.name.clone(),
+                ty: info.ty,
+            });
+        }
+        Ok(w)
+    }
+
+    /// A matrix whose rows are only gathered and dequantized, never in a
+    /// matmul (an embedding table): of any type, with a dot kernel or not
+    pub(crate) fn rows(
+        &self,
+        info: Result<&TensorInfo, Error>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Weight<'g>, Error> {
+        let info = info?;
         let expected = [cols as u64, rows as u64];
         if info.dims != expected {
             return Err(Error::TensorShape {
                 tensor: info.name.clone(),
                 dims: info.dims.clone(),
                 expected: expected.into(),
-            });
-        }
-        if !info.ty.has_dot() {
-            return Err(Error::NoKernel {
-                tensor: info.name.clone(),
-                ty: info.ty,
             });
         }
         Ok(Weight::new(info.ty, cols, rows, self.g.data(info)))

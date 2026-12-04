@@ -119,8 +119,9 @@ Other quants are files of the same repo (`hf download unsloth/Qwen3.8-27B-GGUF
 --dry-run` lists them); `-m hf.co/unsloth/Qwen3.8-27B-GGUF:<quant>` picks one.
 The CPU and Metal kernels cover F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q2_0,
 Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS (CUDA: not yet Q5_0, Q2_0, Q3_K and
-the IQ types); files with other types (Q2_K, Q5_1, the other IQ types) don't
-load.
+the IQ types); files with other types (Q2_K, Q5_1, the other IQ types) in
+their matrices don't load. A table whose rows are only gathered and
+dequantized (Qwen4's n-gram table) can also be Q5_1 or Q2_K.
 
 Qwen3.5 dense models have the same architecture. Qwen3.5 4B runs on Metal and the
 CPU, at about 67 tokens/s on an M2 Max (Q8_0):
@@ -219,7 +220,18 @@ hf download ggml-org/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-Q8_0.gguf   # 59.4 GB
 ```
 
 The Q4_K_M and Q6_K files of the same repository (36.0 and 51.0 GB) have
-types biv has too. These GGUFs write matrices that read the same input as one
+types biv has too, and so do unsloth's split files (its UD-Q5 ones have a Q5_1
+n-gram table, which is only dequantized row by row); UD-Q4_K_XL (36.2 GB) and
+UD-Q5_K_S (41.3 GB) decode at about 55 tokens/s and prefill at about 870:
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*"
+./target/release/biv -m hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
+```
+
+unsloth's GGUFs hold llama.cpp's copy of the chat template, which renders the
+same text (it differs in what its `{% generation %}` covers): both are
+compiled. These GGUFs write matrices that read the same input as one
 (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`: the rows of one, then
 of the other), which biv takes as views of their rows; the separate tensors
 of older files load as before. Its tokenizer is Qwen3.5's vocabulary with
@@ -229,7 +241,8 @@ reasoning by an effort level in the system block, `off`, `low`, `high` (its
 default) and `xhigh`: `--no-think` is `off`, and `--effort medium`, which it
 doesn't have, is `high`. Its reasoning blocks have no newlines around them
 (`<think>…</think>`), and tool results go back in a `tool` role. Its MTP head
-(a separate `mtp-` file in ggml-org's repository) isn't used yet: it decodes
+(a separate `mtp-` file in ggml-org's repository, in the model's file in
+unsloth's) isn't used yet: it decodes
 without drafting.
 
 Control vectors steer the residual stream after each layer, as llama.cpp's do
@@ -603,7 +616,9 @@ chats, `ChatOptions::draft` at 0 or 1 is faster.
   (Q8_0) on 239 tokens: top-1 93.7% and KL 2.8e-2 on the CPU against
   llama.cpp's CPU, 96.7% and 2.3e-2 on Metal against llama.cpp's Metal, where
   llama.cpp's Metal against its CPU gives 95.0% and 3.6e-2 (its
-  hyper-connections amplify rounding); on 4281 tokens on Metal, 96.5% and
+  hyper-connections amplify rounding); unsloth's UD-Q5_K_S (a Q5_1 n-gram
+  table) against llama.cpp's CPU: 95.0% and 2.4e-2 on the CPU, 95.8% and
+  3.1e-2 on Metal; on 4281 tokens on Metal, 96.5% and
   8.7e-3 before 2048 positions, 96.2% and 1.2e-2 past them (sparse attention).
 - `examples/inkperf.rs <gguf> [--cpu] [-c N] [-n M]`: prefill and decode
   rates at a context.

@@ -349,7 +349,8 @@ impl<'a> Model<'a> {
                         "n-gram table too short for its heads",
                     ));
                 }
-                Some(l.weight(Ok(info), p.head_dim, rows)?)
+                // only rows of it are read, dequantized: no dot kernel needed
+                Some(l.rows(Ok(info), p.head_dim, rows)?)
             }
         };
         let inv_freq = (0..cfg.n_rot / 2)

@@ -2269,6 +2269,27 @@ mod tests {
         }
     }
 
+    /// A Q5_1 block of known 5-bit values `q`: `q * d + m`, the fifth bit of
+    /// value `j` at bit `j` of `qh` (llama.cpp's layout); Q5_1 has no dot
+    /// kernel, its rows are only dequantized (an n-gram table)
+    #[test]
+    fn q5_1_dequantizes() {
+        let q: Vec<u8> = (0..32).map(|j| ((j * 7 + 3) % 32) as u8).collect();
+        let (d, m) = (0.5f32, -1.0f32);
+        let mut b = Vec::new();
+        b.extend(f32_to_f16_exact(d).to_le_bytes());
+        b.extend(0xBC00u16.to_le_bytes()); // -1.0
+        let qh: u32 = (0..32).map(|j| ((q[j] as u32 >> 4) & 1) << j).sum();
+        b.extend(qh.to_le_bytes());
+        b.extend((0..16).map(|j| (q[j] & 0xF) | ((q[j + 16] & 0xF) << 4)));
+        assert_eq!(b.len(), GgmlType::Q5_1.row_size(32));
+        let mut y = vec![0.0; 32];
+        dequantize_row(GgmlType::Q5_1, &b, &mut y);
+        let want: Vec<f32> = q.iter().map(|&q| q as f32 * d + m).collect();
+        assert_eq!(y, want);
+        assert!(!GgmlType::Q5_1.has_dot());
+    }
+
     #[test]
     fn bf16_and_f16() {
         assert_eq!(f16_to_f32(0x3C00), 1.0);

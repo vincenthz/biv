@@ -1037,6 +1037,12 @@ impl<'m> Chat<'m> {
         tools: &'p [rt::Tool],
         generation: bool,
     ) -> compiled::Params<'p> {
+        // Qwen4's template, or llama.cpp's copy of it (unsloth's GGUFs), which
+        // renders the same text
+        let qwen4 = matches!(
+            self.template,
+            Some(compiled::Template::Qwen4 | compiled::Template::Qwen4Llamacpp)
+        );
         compiled::Params {
             messages,
             tools,
@@ -1046,16 +1052,12 @@ impl<'m> Chat<'m> {
             preserve_thinking: Some(true),
             // Inkling-2's template has no switch but the effort: none is
             // thinking off, as llama.cpp has it
-            reasoning_effort: Some(match (self.format, self.template) {
-                (Format::Inkling(_), _) if !self.opts.thinking => "none",
+            reasoning_effort: Some(match self.format {
+                Format::Inkling(_) if !self.opts.thinking => "none",
                 // Qwen4's levels are off, low, high (its default) and
                 // xhigh: thinking off must be off, and there's no medium
-                (_, Some(compiled::Template::Qwen4)) if !self.opts.thinking => "off",
-                (_, Some(compiled::Template::Qwen4))
-                    if self.opts.effort == ReasoningEffort::Medium =>
-                {
-                    "high"
-                }
+                _ if qwen4 && !self.opts.thinking => "off",
+                _ if qwen4 && self.opts.effort == ReasoningEffort::Medium => "high",
                 _ => self.opts.effort.as_str(),
             }),
             add_vision_id: false,

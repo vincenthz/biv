@@ -1,4 +1,5 @@
-//! The compiled qwen4 template against Jinja2's renders of the original
+//! The compiled qwen4 templates (Qwen's, and llama.cpp's copy) against
+//! Jinja2's renders of Qwen's
 //! (transformers' settings: `trim_blocks`, `lstrip_blocks`, its `tojson` and
 //! `{% generation %}`), for conversations `rt`'s data can hold: tool results
 //! have no `tool_call_id`, so the template keeps them in their order.
@@ -302,11 +303,20 @@ fn renders_as_jinja2() {
             reasoning_effort: c.reasoning_effort,
             ..Default::default()
         };
-        let got = Template::Qwen4.render(&params);
-        match (got, c.want) {
-            (Ok(s), Ok(want)) => assert_eq!(s.text(), want, "{}", c.what),
-            (Err(e), Err(want)) => assert_eq!(e.0, want, "{}", c.what),
-            (got, want) => panic!("{}: {:?}, not {want:?}", c.what, got.map(|s| s.text())),
+        // llama.cpp's copy (in unsloth's GGUFs) differs only in what its
+        // `{% generation %}` covers
+        for t in [Template::Qwen4, Template::Qwen4Llamacpp] {
+            let got = t.render(&params);
+            match (got, c.want) {
+                (Ok(s), Ok(want)) => assert_eq!(s.text(), want, "{:?}: {}", t, c.what),
+                (Err(e), Err(want)) => assert_eq!(e.0, want, "{:?}: {}", t, c.what),
+                (got, want) => panic!(
+                    "{:?}: {}: {:?}, not {want:?}",
+                    t,
+                    c.what,
+                    got.map(|s| s.text())
+                ),
+            }
         }
     }
 }
@@ -316,6 +326,7 @@ fn renders_as_jinja2() {
 /// are read from the parameters first
 #[test]
 fn reads_its_parameters() {
+    assert_eq!(Template::Qwen4.params(), Template::Qwen4Llamacpp.params());
     assert_eq!(
         Template::Qwen4.params(),
         [

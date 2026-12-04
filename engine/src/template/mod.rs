@@ -12,6 +12,7 @@ pub mod qwen35;
 pub mod qwen36;
 pub mod qwen38;
 pub mod qwen4;
+pub mod qwen4_llamacpp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Template {
@@ -20,6 +21,7 @@ pub enum Template {
     Qwen35,
     Qwen36,
     Qwen38,
+    Qwen4Llamacpp,
     Qwen4,
 }
 
@@ -30,25 +32,26 @@ pub struct Params<'a> {
     pub messages: &'a [rt::Message],
     /// the functions the model may call (all)
     pub tools: &'a [rt::Tool],
-    /// `add_generation_prompt` (flint, qwen35, qwen36, qwen38, qwen4)
+    /// `add_generation_prompt` (flint, qwen35, qwen36, qwen38, qwen4_llamacpp, qwen4)
     pub add_generation_prompt: bool,
     /// `add_vision_id` (qwen35, qwen36, qwen38)
     pub add_vision_id: bool,
-    /// `enable_thinking`: `None` leaves it undefined (qwen35, qwen36, qwen38, qwen4)
+    /// `enable_thinking`: `None` leaves it undefined (qwen35, qwen36, qwen38, qwen4_llamacpp, qwen4)
     pub enable_thinking: Option<bool>,
-    /// `preserve_thinking`: `None` leaves it undefined (qwen36, qwen38, qwen4)
+    /// `preserve_thinking`: `None` leaves it undefined (qwen36, qwen38, qwen4_llamacpp, qwen4)
     pub preserve_thinking: Option<bool>,
-    /// `reasoning_effort`: `None` leaves it undefined (inkling2, qwen38, qwen4)
+    /// `reasoning_effort`: `None` leaves it undefined (inkling2, qwen38, qwen4_llamacpp, qwen4)
     pub reasoning_effort: Option<&'a str>,
 }
 
 impl Template {
-    pub const ALL: [Template; 6] = [
+    pub const ALL: [Template; 7] = [
         Template::Flint,
         Template::Inkling2,
         Template::Qwen35,
         Template::Qwen36,
         Template::Qwen38,
+        Template::Qwen4Llamacpp,
         Template::Qwen4,
     ];
 
@@ -59,6 +62,7 @@ impl Template {
             Template::Qwen35 => "qwen35",
             Template::Qwen36 => "qwen36",
             Template::Qwen38 => "qwen38",
+            Template::Qwen4Llamacpp => "qwen4_llamacpp",
             Template::Qwen4 => "qwen4",
         }
     }
@@ -71,6 +75,7 @@ impl Template {
             Template::Qwen35 => qwen35::TEMPLATE_HASH,
             Template::Qwen36 => qwen36::TEMPLATE_HASH,
             Template::Qwen38 => qwen38::TEMPLATE_HASH,
+            Template::Qwen4Llamacpp => qwen4_llamacpp::TEMPLATE_HASH,
             Template::Qwen4 => qwen4::TEMPLATE_HASH,
         }
     }
@@ -106,6 +111,14 @@ impl Template {
                 "tools",
                 "add_generation_prompt",
                 "add_vision_id",
+                "enable_thinking",
+                "preserve_thinking",
+                "reasoning_effort",
+            ],
+            Template::Qwen4Llamacpp => &[
+                "messages",
+                "tools",
+                "add_generation_prompt",
                 "enable_thinking",
                 "preserve_thinking",
                 "reasoning_effort",
@@ -153,6 +166,14 @@ impl Template {
                 tools: p.tools,
                 add_generation_prompt: p.add_generation_prompt,
                 add_vision_id: p.add_vision_id,
+                enable_thinking: p.enable_thinking,
+                preserve_thinking: p.preserve_thinking,
+                reasoning_effort: p.reasoning_effort,
+            }),
+            Template::Qwen4Llamacpp => qwen4_llamacpp::render(&qwen4_llamacpp::Params {
+                messages: p.messages,
+                tools: p.tools,
+                add_generation_prompt: p.add_generation_prompt,
                 enable_thinking: p.enable_thinking,
                 preserve_thinking: p.preserve_thinking,
                 reasoning_effort: p.reasoning_effort,
