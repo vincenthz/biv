@@ -514,6 +514,32 @@ impl<'g> Loader<'g> {
         Ok(Weight::new(info.ty, cols, rows, self.g.data(info)))
     }
 
+    /// Two matrices of `cols` that read the same input: the `merged` one of
+    /// their rows one after the other (`[a | b]`, as llama.cpp's converter
+    /// writes them), as two views of it, else the separate `a` and `b`
+    fn pair(
+        &self,
+        merged: &str,
+        (a, rows_a): (&str, usize),
+        (b, rows_b): (&str, usize),
+        cols: usize,
+    ) -> Result<(Weight<'g>, Weight<'g>), Error> {
+        let t = &self.g.tensors;
+        let get = |name: &str| t.get(name).ok_or_else(|| Error::MissingTensor(name.into()));
+        if t.get(merged).is_none() {
+            return Ok((
+                self.weight(get(a), cols, rows_a)?,
+                self.weight(get(b), cols, rows_b)?,
+            ));
+        }
+        let both = self.weight(get(merged), cols, rows_a + rows_b)?;
+        let (da, db) = both.data.split_at(rows_a * both.ty.row_size(cols));
+        Ok((
+            Weight::new(both.ty, cols, rows_a, da),
+            Weight::new(both.ty, cols, rows_b, db),
+        ))
+    }
+
     /// A stack of `n` matrices of `rows` rows of `cols`, one per expert
     fn experts(
         &self,
@@ -668,17 +694,30 @@ impl<'g> Loader<'g> {
                     "ssm value heads not a multiple of key heads",
                 ));
             }
+            let b = |name: &str| format!("blk.{i}.{name}.weight");
+            let (wqkv, wgate) = l.pair(
+                &b("attn_qkv_gate"),
+                (&b("attn_qkv"), conv_dim),
+                (&b("attn_gate"), d_inner),
+                e,
+            )?;
+            let (wbeta, walpha) = l.pair(
+                &b("ssm_beta_alpha"),
+                (&b("ssm_beta"), hv),
+                (&b("ssm_alpha"), hv),
+                e,
+            )?;
             Mixer::DeltaNet(DeltaNet {
-                wqkv: l.weight(tensor!(t, blk[i].attn_qkv.weight), e, conv_dim)?,
-                wgate: l.weight(tensor!(t, blk[i].attn_gate.weight), e, d_inner)?,
+                wqkv,
+                wgate,
                 conv1d: l.vec(
                     tensor!(t, blk[i].ssm_conv1d.weight),
                     cfg.conv_kernel * conv_dim,
                 )?,
                 dt_bias: l.vec(tensor!(t, blk[i].ssm_dt.bias), hv)?,
                 a: l.vec(tensor!(t, blk[i].ssm_a), hv)?,
-                wbeta: l.weight(tensor!(t, blk[i].ssm_beta.weight), e, hv)?,
-                walpha: l.weight(tensor!(t, blk[i].ssm_alpha.weight), e, hv)?,
+                wbeta,
+                walpha,
                 norm: l.vec(tensor!(t, blk[i].ssm_norm.weight), cfg.ssm_state)?,
                 wout: l.weight(tensor!(t, blk[i].ssm_out.weight), d_inner, e)?,
                 gate_sigmoid: cfg.arch == Arch::Qwen4Exp,

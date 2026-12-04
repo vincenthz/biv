@@ -32,7 +32,7 @@ usage: biv [options]
                             briefly)
       --effort <level>      reasoning effort: low, medium, high, xhigh
                             [default: xhigh] (Qwen, where high is xhigh;
-                            Inkling-2)
+                            Qwen4, where medium is high; Inkling-2)
       --builtin-format      render prompts with biv's built-in formats, even
                             when the model's chat template is a compiled one
   -c, --ctx <n>             context size in tokens [default: 16384]

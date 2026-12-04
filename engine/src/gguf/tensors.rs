@@ -151,12 +151,16 @@ node! {
         attn_qkv: Param,
         /// z: output gate of the delta net
         attn_gate: Param,
+        /// `attn_qkv` rows then `attn_gate` rows, in one
+        attn_qkv_gate: Param,
         ssm_conv1d: Param,
         ssm_dt: Param,
         /// `A_log`
         ssm_a: Tensor,
         ssm_beta: Param,
         ssm_alpha: Param,
+        /// `ssm_beta` rows then `ssm_alpha` rows, in one
+        ssm_beta_alpha: Param,
         ssm_norm: Param,
         ssm_out: Param,
 
@@ -209,15 +213,18 @@ node! {
 
         /// `qwen4exp`: the hyper-connection mixers before the token mixer
         /// and before the feed-forward: the norm of the streams, the gate's
-        /// bottleneck down and up, and the streams' write weights
+        /// bottleneck down and up, and the streams' write weights; down and
+        /// inject may be one, `down_inject`, down rows then inject rows
         hc_attn_norm: Param,
         hc_attn_down: Param,
         hc_attn_up: Param,
         hc_attn_inject: Param,
+        hc_attn_down_inject: Param,
         hc_ffn_norm: Param,
         hc_ffn_down: Param,
         hc_ffn_up: Param,
         hc_ffn_inject: Param,
+        hc_ffn_down_inject: Param,
         /// `qwen4exp`: the n-gram embeddings' key and value projections, the
         /// norms of the key, the streams and the gated value, and the conv
         /// `[channel][tap]`

@@ -27,6 +27,9 @@ pub enum PromptPart<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pre {
     Qwen35,
+    /// Qwen3.5's split, with `ignore_merges` (Qwen4: the same vocabulary,
+    /// encoded by tiktoken)
+    Qwen4,
     Flint,
     /// o200k's split, and a piece that is a token is that token, whatever
     /// the merges would make of it (`ignore_merges`)
@@ -284,6 +287,7 @@ impl Tokenizer {
         let pre_name = ggml.pre.as_deref().unwrap_or("qwen35");
         let pre = match (model.as_str(), pre_name) {
             ("gpt2", "qwen35") => Pre::Qwen35,
+            ("gpt2", "qwen4") => Pre::Qwen4,
             ("gpt2", "flint") => Pre::Flint,
             ("gpt2", "inkling2") => Pre::Inkling2,
             _ => {
@@ -500,6 +504,15 @@ impl Tokenizer {
             Pre::Qwen35 => {
                 for piece in pre_split(text) {
                     self.bpe(piece.as_bytes(), &mut scratch, out);
+                }
+            }
+            Pre::Qwen4 => {
+                let mut encoded = String::new();
+                for piece in pre_split(text) {
+                    match self.whole_token(piece, &mut encoded) {
+                        Some(id) => out.push(id),
+                        None => self.bpe(piece.as_bytes(), &mut scratch, out),
+                    }
                 }
             }
             Pre::Flint => flint_split(text, |piece| self.bpe(piece.as_bytes(), &mut scratch, out)),
@@ -1286,19 +1299,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// The tokenizer of Inkling-2-Mini's GGUF, from `BIV_INKLING2_GGUF` or the
-    /// Hugging Face cache, if there: only the start of the file is read
-    pub(crate) fn inkling2() -> Option<Tokenizer> {
+    /// The tokenizer of the GGUF `file` of the Hugging Face repository `repo`
+    /// (`owner--name`), from the environment variable `var` or the cache, if
+    /// there: only the start of the file is read
+    fn cached(var: &str, repo: &str, file: &str) -> Option<Tokenizer> {
         use std::io::Read;
-        let path = match std::env::var_os("BIV_INKLING2_GGUF") {
+        let path = match std::env::var_os(var) {
             Some(p) => std::path::PathBuf::from(p),
             None => {
                 let snapshots = std::path::Path::new(&std::env::var_os("HOME")?)
-                    .join(".cache/huggingface/hub/models--ggml-org--Inkling-2-Mini-GGUF/snapshots");
+                    .join(".cache/huggingface/hub")
+                    .join(std::format!("models--{repo}"))
+                    .join("snapshots");
                 std::fs::read_dir(snapshots)
                     .ok()?
                     .flatten()
-                    .map(|d| d.path().join("Inkling-2-Mini-Q8_0.gguf"))
+                    .map(|d| d.path().join(file))
                     .find(|p| p.exists())?
             }
         };
@@ -1310,6 +1326,50 @@ pub(crate) mod tests {
             .read_to_end(&mut head)
             .ok()?;
         Some(Tokenizer::from_gguf_bytes(&head).unwrap())
+    }
+
+    /// The tokenizer of Inkling-2-Mini's GGUF, from `BIV_INKLING2_GGUF` or the
+    /// Hugging Face cache, if there
+    pub(crate) fn inkling2() -> Option<Tokenizer> {
+        cached(
+            "BIV_INKLING2_GGUF",
+            "ggml-org--Inkling-2-Mini-GGUF",
+            "Inkling-2-Mini-Q8_0.gguf",
+        )
+    }
+
+    /// Hugging Face `tokenizers`' ids with Qwen4's `tokenizer-compat/tokenizer.json`:
+    /// the words that are tokens are those tokens, not what the merges make
+    /// of them (the comments)
+    #[test]
+    fn qwen4_encodes_as_hugging_face() {
+        let Some(tok) = cached(
+            "BIV_QWEN4_GGUF",
+            "ggml-org--Qwen4-35B-A3B-GGUF",
+            "Qwen4-35B-A3B-Q8_0.gguf",
+        ) else {
+            std::eprintln!("no Qwen4-35B-A3B GGUF: skipped");
+            return;
+        };
+        assert_eq!(tok.pre, Pre::Qwen4);
+        #[rustfmt::skip]
+        let vectors: &[(&str, &[TokenId])] = &[
+            ("Hello world", &[9419, 1814]),
+            (" Hello world", &[21251, 1814]),
+            ("Hello \n\n world", &[9419, 4558, 1814]),
+            ("I'm you're they'LL", &[40, 2688, 488, 2224, 781, 6, 3950]),
+            ("naïve café résumé", &[3267, 36328, 571, 50203, 238976]),
+            ("1234567 12.5", &[16, 17, 18, 19, 20, 21, 22, 220, 16, 17, 13, 20]),
+            ("x = foo(bar)+1;\n\treturn x\r\n", &[87, 283, 14785, 52794, 7030, 16, 26, 198, 827, 830, 317]),
+            ("😀👍🏽 中文测试 日本語 한국어", &[169706, 9008, 239, 235, 9008, 237, 121, 220, 99986, 99449, 220, 247359, 190925]),
+            ("毛泽东", &[105115]), // [97008, 98340, 96265]
+            ("俱乐部的", &[137800]), // [98112, 96404, 100765]
+            ("众所周知，不可思议", &[115364, 3709, 97196, 96346, 96279]), // [96546, 102662, 96070, …]
+            ("Reasoning effort is set to high.", &[24342, 286, 4879, 369, 716, 310, 1496, 13]),
+        ];
+        for (text, ids) in vectors {
+            assert_eq!(&tok.encode(text)[..], *ids, "{text:?}");
+        }
     }
 
     /// Hugging Face `tokenizers`' ids with Inkling-2's `tokenizer.json`

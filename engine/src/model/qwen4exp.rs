@@ -286,11 +286,18 @@ impl<'a> Model<'a> {
                     .ok_or_else(|| Error::MissingTensor(format!("blk.{i}.{name}")))
             };
             let mixer_hc = |p: &str| -> Result<Hc<'a>, Error> {
+                let n = |s: &str| format!("blk.{i}.hc_{p}_{s}.weight");
+                let (down, inject) = l.pair(
+                    &n("down_inject"),
+                    (&n("down"), rank),
+                    (&n("inject"), hc),
+                    hcd,
+                )?;
                 Ok(Hc {
                     norm: l.vec(b(&format!("hc_{p}_norm.weight")), hcd)?,
-                    down: l.weight(b(&format!("hc_{p}_down.weight")), hcd, rank)?,
+                    down,
                     up: l.weight(b(&format!("hc_{p}_up.weight")), rank, hcd)?,
-                    inject: Some(l.weight(b(&format!("hc_{p}_inject.weight")), hcd, hc)?),
+                    inject: Some(inject),
                 })
             };
             let indexer = match q.qsa[i] {

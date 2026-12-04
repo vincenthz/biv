@@ -143,6 +143,7 @@ pub fn generate(source: &str, opts: &Options<'_>) -> Result<Generated, GenError>
     let mut g = Gen::default();
     g.collect_macros(&t.children)?;
     let top = assigned(&t.children);
+    let seeded = seeded(&t.children, &top);
 
     g.line("/// Render the template");
     g.open("pub fn render(params: &Params<'_>) -> rt::R<rt::Str> {");
@@ -163,18 +164,23 @@ pub fn generate(source: &str, opts: &Options<'_>) -> Result<Generated, GenError>
         }
     }
     let macros = std::mem::take(&mut g.w);
+    g.context.extend(seeded.iter().cloned());
 
     // a parameter is a name the template never sets: then all its reads are
     // the parameter's
     let mut bound = HashSet::new();
     bound_names(&t.children, &mut bound);
-    if let Some(name) = g.context.iter().find(|n| bound.contains(*n)) {
+    if let Some(name) = g
+        .context
+        .iter()
+        .find(|n| bound.contains(*n) && !seeded.contains(*n))
+    {
         return Err(GenError {
             line: 0,
             msg: format!("`{name}` is read from the context, and set by the template"),
         });
     }
-    let params = params::infer(&t.children, &g.context)?;
+    let params = params::infer(&t.children, &g.context, &seeded)?;
 
     let hash = fnv1a(source);
     let mut code = String::new();
@@ -262,6 +268,73 @@ fn params_code(params: &[params::Param]) -> String {
     c
 }
 
+/// The names of `top`, those the template sets at its top level, that it
+/// reads before it sets them: their first value is the context's, as in
+/// `{% set flag = flag | default(true) %}`
+fn seeded(stmts: &[ast::Stmt<'_>], top: &[String]) -> BTreeSet<String> {
+    // in order: a read is the context's if no statement before set the name
+    // on every path to it
+    fn walk(
+        stmts: &[ast::Stmt<'_>],
+        top: &[String],
+        set: &mut HashSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let check = |read: &HashSet<String>, set: &HashSet<String>, out: &mut BTreeSet<String>| {
+            for n in top {
+                if read.contains(n) && !set.contains(n) {
+                    out.insert(n.clone());
+                }
+            }
+        };
+        for s in stmts {
+            let mut read = HashSet::new();
+            match s {
+                ast::Stmt::Set(x) => {
+                    expr_vars(&x.expr, &mut read);
+                    check(&read, set, out);
+                }
+                ast::Stmt::IfCond(c) => {
+                    expr_vars(&c.expr, &mut read);
+                    check(&read, set, out);
+                    let (mut a, mut b) = (set.clone(), set.clone());
+                    walk(&c.true_body, top, &mut a, out);
+                    walk(&c.false_body, top, &mut b, out);
+                    // set after the `if` when set on both paths
+                    set.extend(a.intersection(&b).cloned().collect::<Vec<_>>());
+                    continue;
+                }
+                ast::Stmt::ForLoop(f) => {
+                    expr_vars(&f.iter, &mut read);
+                    check(&read, set, out);
+                    // the loop's own names are its own: they don't outlive it
+                    let mut inner = set.clone();
+                    let mut own = HashSet::new();
+                    expr_vars(&f.target, &mut own);
+                    inner.extend(own);
+                    inner.insert("loop".into());
+                    if let Some(e) = &f.filter_expr {
+                        let mut r = HashSet::new();
+                        expr_vars(e, &mut r);
+                        check(&r, &inner, out);
+                    }
+                    walk(&f.body, top, &mut inner.clone(), out);
+                    walk(&f.else_body, top, &mut set.clone(), out);
+                    continue;
+                }
+                other => {
+                    reads(core::slice::from_ref(other), &mut read);
+                    check(&read, set, out);
+                }
+            }
+            set.extend(assigned(core::slice::from_ref(s)));
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(stmts, top, &mut HashSet::new(), &mut out);
+    out
+}
+
 /// Every name a template sets anywhere: assigned, a loop's, a macro's or a
 /// `with`'s
 fn bound_names(stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>) {
@@ -294,10 +367,8 @@ fn bound_names(stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>) {
                 target(&s.target, out);
                 bound_names(&s.body, out);
             }
-            ast::Stmt::Macro(m) => {
-                m.args.iter().for_each(|a| target(a, out));
-                bound_names(&m.body, out);
-            }
+            // a macro's parameters are its own names, not the template's
+            ast::Stmt::Macro(m) => bound_names(&m.body, out),
             ast::Stmt::AutoEscape(a) => bound_names(&a.body, out),
             ast::Stmt::FilterBlock(f) => bound_names(&f.body, out),
             ast::Stmt::CallBlock(c) => bound_names(&c.macro_decl.body, out),
@@ -399,13 +470,29 @@ fn assigned(stmts: &[ast::Stmt<'_>]) -> Vec<String> {
 
 /// Every variable name statements mention, nested scopes included
 fn mentioned(stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>) {
+    vars(stmts, out, true)
+}
+
+/// Every variable name statements read, nested scopes included: as
+/// [`mentioned`], without the names assigned and the macros' bodies
+fn reads(stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>) {
+    vars(stmts, out, false)
+}
+
+fn vars(stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>, targets: bool) {
+    let mentioned = |stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>| vars(stmts, out, targets);
+    let target = |e: &ast::Expr<'_>, out: &mut HashSet<String>| {
+        if targets {
+            expr_vars(e, out)
+        }
+    };
     for s in stmts {
         match s {
             ast::Stmt::Template(t) => mentioned(&t.children, out),
             ast::Stmt::EmitExpr(e) => expr_vars(&e.expr, out),
             ast::Stmt::EmitRaw(_) => {}
             ast::Stmt::ForLoop(f) => {
-                expr_vars(&f.target, out);
+                target(&f.target, out);
                 expr_vars(&f.iter, out);
                 if let Some(e) = &f.filter_expr {
                     expr_vars(e, out);
@@ -420,17 +507,17 @@ fn mentioned(stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>) {
             }
             ast::Stmt::WithBlock(w) => {
                 for (t, e) in &w.assignments {
-                    expr_vars(t, out);
+                    target(t, out);
                     expr_vars(e, out);
                 }
                 mentioned(&w.body, out);
             }
             ast::Stmt::Set(s) => {
-                expr_vars(&s.target, out);
+                target(&s.target, out);
                 expr_vars(&s.expr, out);
             }
             ast::Stmt::SetBlock(s) => {
-                expr_vars(&s.target, out);
+                target(&s.target, out);
                 if let Some(f) = &s.filter {
                     expr_vars(f, out);
                 }
@@ -438,7 +525,8 @@ fn mentioned(stmts: &[ast::Stmt<'_>], out: &mut HashSet<String>) {
             }
             ast::Stmt::AutoEscape(a) => mentioned(&a.body, out),
             ast::Stmt::FilterBlock(f) => mentioned(&f.body, out),
-            ast::Stmt::Macro(m) => mentioned(&m.body, out),
+            ast::Stmt::Macro(m) if targets => mentioned(&m.body, out),
+            ast::Stmt::Macro(_) => {}
             ast::Stmt::CallBlock(c) => {
                 expr_vars(&c.call.expr, out);
                 c.call.args.iter().for_each(|a| arg_vars(a, out));
@@ -1346,6 +1434,16 @@ impl Gen {
                     return fail(span, "the dictsort filter's by and reverse");
                 }
                 format!("rt::f_dictsort({}, {})?", v.r(), self.arg(a[0])?)
+            }
+            "sort" => {
+                let a = args(&["reverse", "case_sensitive", "attribute"])?;
+                format!(
+                    "rt::f_sort({}, {}, {}, {})?",
+                    v.r(),
+                    self.arg(a[0])?,
+                    self.arg(a[1])?,
+                    self.arg(a[2])?
+                )
             }
             "float" => {
                 let a = args(&["default"])?;

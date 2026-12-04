@@ -164,3 +164,40 @@ fn message_name() {
     m.name = Some("f".into());
     assert_eq!(rt::to_str(&has_name(&m)).text(), "f");
 }
+
+#[test]
+fn sort_filter() {
+    let list = |v: Vec<Value>| Value::list(v);
+    let m = |p: i64, s: &str| Value::map(vec![("position", Value::Int(p)), ("s", Value::lit(s))]);
+    let u = Value::Undefined;
+    // by attribute, stably
+    let v = list(vec![m(2, "a"), m(0, "b"), m(1, "c"), m(0, "d")]);
+    let got = rt::f_sort(&v, &u, &u, &Value::lit("position")).unwrap();
+    let order: Vec<String> = rt::iter(&got)
+        .unwrap()
+        .iter()
+        .map(|x| rt::to_str(&rt::getattr(x, "s")).text())
+        .collect();
+    assert_eq!(order, ["b", "d", "c", "a"]);
+    // reversed, strings case-insensitively unless asked
+    let w = list(vec![Value::lit("b"), Value::lit("A"), Value::lit("c")]);
+    let text = |v: &Value| {
+        rt::iter(v)
+            .unwrap()
+            .iter()
+            .map(|x| rt::to_str(x).text())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(text(&rt::f_sort(&w, &u, &u, &u).unwrap()), ["A", "b", "c"]);
+    assert_eq!(
+        text(&rt::f_sort(&w, &Value::Bool(true), &u, &u).unwrap()),
+        ["c", "b", "A"]
+    );
+    assert_eq!(
+        text(&rt::f_sort(&w, &u, &Value::Bool(true), &u).unwrap()),
+        ["A", "b", "c"]
+    );
+    // what can't be compared is an error
+    let x = list(vec![Value::Int(1), Value::None]);
+    assert!(rt::f_sort(&x, &u, &u, &u).is_err());
+}

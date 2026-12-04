@@ -903,6 +903,60 @@ pub fn f_dictsort(v: &Value, case_sensitive: &Value) -> R {
     ))
 }
 
+/// `sort(reverse=false, case_sensitive=false, attribute=none)`: the items
+/// of a sequence in order, stably, by their value or by that of `attribute`
+/// (a dotted path); strings compare case-insensitively unless
+/// `case_sensitive`. Items that cannot be compared are an error, as in
+/// Python.
+pub fn f_sort(v: &Value, reverse: &Value, case_sensitive: &Value, attribute: &Value) -> R {
+    use core::cmp::Ordering;
+    let items = iter(v)?;
+    let path: Vec<String> = match attribute {
+        Value::Undefined | Value::None => Vec::new(),
+        Value::Str(a) => a.text().split('.').map(str::to_owned).collect(),
+        other => return err(format!("a sort attribute that is a {}", other.type_name())),
+    };
+    let fold = !truthy(case_sensitive);
+    let key = |x: &Value| -> Value {
+        let mut k = x.clone();
+        for p in &path {
+            k = match p.parse::<usize>() {
+                Ok(i) => match &k {
+                    Value::List(l) => l.get(i).cloned().unwrap_or_default(),
+                    _ => getattr(&k, p),
+                },
+                Err(_) => getattr(&k, p),
+            };
+        }
+        match &k {
+            Value::Str(s) if fold => Value::data(&s.text().to_lowercase()),
+            _ => k,
+        }
+    };
+    let mut keyed: Vec<(Value, Value)> = items.into_iter().map(|x| (key(&x), x)).collect();
+    // compare every key with the first first, so that the sort can't fail
+    if let Some((first, _)) = keyed.first() {
+        for (k, _) in &keyed[1..] {
+            cmp("<", first, k)?;
+        }
+    }
+    let order = |a: &Value, b: &Value| -> Ordering {
+        if cmp("<", a, b).unwrap_or(false) {
+            Ordering::Less
+        } else if cmp(">", a, b).unwrap_or(false) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    };
+    if truthy(reverse) {
+        keyed.sort_by(|a, b| order(&b.0, &a.0));
+    } else {
+        keyed.sort_by(|a, b| order(&a.0, &b.0));
+    }
+    Ok(Value::list(keyed.into_iter().map(|(_, x)| x).collect()))
+}
+
 /// `float`: a number as a float, a string parsed as one, else `default`
 /// (0.0)
 pub fn f_float(v: &Value, default: &Value) -> R {

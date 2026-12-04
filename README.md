@@ -19,7 +19,7 @@ Models architecture supported:
 * qwen35moe (supported Qwen3.6-35B-A3B)
 * flint
 * inkling2_loop (supported Inkling-2-Mini)
-* qwen4exp (supported Qwen3.8-Flash-Next GSQ-RCO; Metal and CPU)
+* qwen4exp (supported Qwen3.8-Flash-Next GSQ-RCO, Qwen4-35B-A3B; Metal and CPU)
 
 Note: It might support other models that use those model architectures.
 
@@ -204,6 +204,33 @@ hf download alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF --incl
 Its n-gram table (28.8 GB) stays in host memory, mapped from the file, a few
 rows read per token; the other weights (37 GB) go to the GPU. Its chat template
 is Qwen3.8's; its GGUF has no MTP head.
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) has the same
+architecture (`qwen4exp`: 40 layers, 256 experts, 8 per token, plus a gated
+shared expert; the n-gram embeddings added by layer 1) and runs on Metal and the
+CPU. Its Q8_0 file (59.4 GB, 21.8 GB of it the n-gram table, which stays in
+host memory) decodes at about 55 tokens/s on an M2 Max and prefills 512 tokens
+at about 930 tokens/s (llama.cpp: 48 and 900); about 14 tokens/s on the CPU
+(llama.cpp: 9):
+
+```sh
+hf download ggml-org/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-Q8_0.gguf   # 59.4 GB
+./target/release/biv -m hf.co/ggml-org/Qwen4-35B-A3B-GGUF:Q8_0
+```
+
+The Q4_K_M and Q6_K files of the same repository (36.0 and 51.0 GB) have
+types biv has too. These GGUFs write matrices that read the same input as one
+(`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`: the rows of one, then
+of the other), which biv takes as views of their rows; the separate tensors
+of older files load as before. Its tokenizer is Qwen3.5's vocabulary with
+`ignore_merges` (`tokenizer.ggml.pre` is `qwen4`): a piece that is a token is
+that token, whatever the merges would make of it. Its chat template sets the
+reasoning by an effort level in the system block, `off`, `low`, `high` (its
+default) and `xhigh`: `--no-think` is `off`, and `--effort medium`, which it
+doesn't have, is `high`. Its reasoning blocks have no newlines around them
+(`<think>…</think>`), and tool results go back in a `tool` role. Its MTP head
+(a separate `mtp-` file in ggml-org's repository) isn't used yet: it decodes
+without drafting.
 
 Control vectors steer the residual stream after each layer, as llama.cpp's do
 (every model but Inkling-2-Mini, on Metal and the CPU):
@@ -572,7 +599,12 @@ chats, `ChatOptions::draft` at 0 or 1 is faster.
   tokens: top-1 97.3–97.7% and KL 4.7e-3–7.8e-3 on the CPU, 96.0–97.7% and
   5.3e-3–6.1e-3 on Metal, 96.5–97.5% and 4.3e-3–8.7e-3 on CUDA (decode
   steps, verify passes of 8 and 64), where llama.cpp against itself with
-  another batch size gives 97.4–97.7% and 4.5e-3–5.3e-3.
+  another batch size gives 97.4–97.7% and 4.5e-3–5.3e-3. Qwen4-35B-A3B
+  (Q8_0) on 239 tokens: top-1 93.7% and KL 2.8e-2 on the CPU against
+  llama.cpp's CPU, 96.7% and 2.3e-2 on Metal against llama.cpp's Metal, where
+  llama.cpp's Metal against its CPU gives 95.0% and 3.6e-2 (its
+  hyper-connections amplify rounding); on 4281 tokens on Metal, 96.5% and
+  8.7e-3 before 2048 positions, 96.2% and 1.2e-2 past them (sparse attention).
 - `examples/inkperf.rs <gguf> [--cpu] [-c N] [-n M]`: prefill and decode
   rates at a context.
 
@@ -697,6 +729,8 @@ arrays went to memory and the kernel was slower than split-K.
   little: it saves one instruction per 32 products, while the per-block float
   scaling dominates.
 - Draft on the GPU without a round trip per token.
+- Qwen4's MTP head (a QSA layer over the hyper-connection streams, from a
+  separate GGUF or the model's own), and `qwen4exp` on CUDA.
 - A stronger drafter: DFlash2 (a 5-layer model reading 5 of the trunk's layers,
   drafting a 7-token block in one pass) keeps 3.1–3.3 tokens per step against
   2.8–2.9 for the MTP head in HyperQwen's measurements, at 1.2 GB read per step

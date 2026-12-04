@@ -101,13 +101,37 @@ struct Walk<'n> {
     usage: BTreeMap<String, Usage>,
 }
 
-/// The types of the context variables `names`, from how `stmts` reads them
-pub fn infer(stmts: &[ast::Stmt<'_>], names: &BTreeSet<String>) -> Result<Vec<Param>, GenError> {
+/// The types of the context variables `names`, from how `stmts` reads them.
+/// Those of `seeded`, which the template sets at its top level, from how it
+/// reads them until it does: then they hold the template's own values.
+pub fn infer(
+    stmts: &[ast::Stmt<'_>],
+    names: &BTreeSet<String>,
+    seeded: &BTreeSet<String>,
+) -> Result<Vec<Param>, GenError> {
+    let others: BTreeSet<String> = names.difference(seeded).cloned().collect();
     let mut w = Walk {
-        names,
+        names: &others,
         usage: BTreeMap::new(),
     };
     w.stmts(stmts);
+    for name in seeded.intersection(names) {
+        let one = BTreeSet::from([name.clone()]);
+        let mut first = Walk {
+            names: &one,
+            usage: BTreeMap::new(),
+        };
+        for s in stmts {
+            if let ast::Stmt::Set(x) = s
+                && matches!(&x.target, ast::Expr::Var(v) if v.id == name)
+            {
+                first.expr(&x.expr, Use::Other);
+                break;
+            }
+            first.stmt(s);
+        }
+        w.usage.extend(first.usage);
+    }
     let mut out = Vec::new();
     for name in names {
         let u = w.usage.remove(name).unwrap_or_default();
@@ -330,6 +354,8 @@ impl Walk<'_> {
                             match d {
                                 Some(ValueKind::String) => Use::Str,
                                 Some(ValueKind::Bool) => Use::Bool,
+                                // `x | default(none)`: x may be left undefined
+                                Some(ValueKind::None) => Use::Defined,
                                 _ => Use::Other,
                             }
                         }
