@@ -533,6 +533,25 @@ pub enum Event<'a> {
     ToolCall(&'a ToolCall),
 }
 
+/// A message of a conversation written without generating, see
+/// [`Chat::write`]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    /// of the user
+    User(String),
+    /// the results of the last answer's function calls, in their order
+    Results(Vec<String>),
+    Answer(Answer),
+}
+
+/// An answer of the model
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub reasoning: String,
+    pub text: String,
+    pub calls: Vec<ToolCall>,
+}
+
 /// A function call the model made
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
@@ -543,6 +562,25 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
+    /// As the compiled templates take it: the arguments that read as JSON
+    /// but strings (numbers, booleans, arrays, objects) as that
+    fn to_template(&self) -> rt::ToolCall {
+        rt::ToolCall {
+            name: self.name.clone(),
+            arguments: self
+                .arguments
+                .iter()
+                .map(|(k, v)| {
+                    let j = match rt::Json::parse(v.trim()) {
+                        Ok(j) if !matches!(j, rt::Json::Str(_)) => j,
+                        _ => rt::Json::Str(v.clone()),
+                    };
+                    (k.clone(), j)
+                })
+                .collect(),
+        }
+    }
+
     /// From the text between `<tool_call>` and `</tool_call>` in `format`
     fn parse_as(format: Format, text: &str) -> Option<Self> {
         match format {
@@ -775,6 +813,20 @@ fn after(s: &rt::Str, mark: &str) -> Option<rt::Str> {
         rest.push(&seg.text, seg.lit);
     }
     Some(rest)
+}
+
+/// `s` without its first `n` bytes
+fn skip(s: &rt::Str, mut n: usize) -> rt::Str {
+    let mut rest = rt::Str::default();
+    for seg in &s.0 {
+        if n >= seg.text.len() {
+            n -= seg.text.len();
+            continue;
+        }
+        rest.push(&seg.text[n..], seg.lit);
+        n = 0;
+    }
+    rest
 }
 
 /// The longest end of `a` that starts `b`
@@ -1469,7 +1521,14 @@ impl<'m> Chat<'m> {
         on_event: impl FnMut(Event<'_>),
         stop: impl Fn() -> bool,
     ) -> Result<TurnStats, Error> {
-        let prompt = match (self.template, self.format) {
+        let prompt = self.user_prompt(user)?;
+        self.answer(prompt, sampler, on_event, stop)
+    }
+
+    /// The tokens of the turn of a user message: what is left of the
+    /// previous answer, the message, the generation prompt
+    fn user_prompt(&self, user: &str) -> Result<Vec<TokenId>, Error> {
+        Ok(match (self.template, self.format) {
             (Some(t), _) => self.template_turn(t, &[rt::Message::new(rt::Role::User, user)])?,
             (None, Format::ChatMl { .. }) => self.turn_tokens(&[
                 Template("<|im_start|>user\n"),
@@ -1484,8 +1543,7 @@ impl<'m> Chat<'m> {
                 Content(user),
                 Template("<|end_message|>"),
             ])?,
-        };
-        self.answer(prompt, sampler, on_event, stop)
+        })
     }
 
     /// Send the results of the function calls of the last answer, in their
@@ -1499,6 +1557,13 @@ impl<'m> Chat<'m> {
         on_event: impl FnMut(Event<'_>),
         stop: impl Fn() -> bool,
     ) -> Result<TurnStats, Error> {
+        let prompt = self.results_prompt(responses)?;
+        self.answer(prompt, sampler, on_event, stop)
+    }
+
+    /// The tokens of the turn of the results of the last answer's calls:
+    /// what is left of the answer, the results, the generation prompt
+    fn results_prompt(&self, responses: &[impl AsRef<str>]) -> Result<Vec<TokenId>, Error> {
         let names: &[String] = if self.calls.len() == responses.len() {
             &self.calls
         } else {
@@ -1513,8 +1578,7 @@ impl<'m> Chat<'m> {
                     ..rt::Message::new(rt::Role::Tool, r.as_ref())
                 })
                 .collect();
-            let prompt = self.template_turn(t, &messages)?;
-            return self.answer(prompt, sampler, on_event, stop);
+            return self.template_turn(t, &messages);
         }
         if let Format::Inkling(_) = self.format {
             let mut message = Vec::new();
@@ -1529,8 +1593,7 @@ impl<'m> Chat<'m> {
                     Template("<|end_message|>"),
                 ]);
             }
-            let prompt = self.inkling_turn(&message)?;
-            return self.answer(prompt, sampler, on_event, stop);
+            return self.inkling_turn(&message);
         }
         let flint: Vec<Cow<'_, str>> = match self.format {
             Format::ChatMl { .. } | Format::Inkling(_) => Vec::new(),
@@ -1556,8 +1619,153 @@ impl<'m> Chat<'m> {
                 ]);
             }
         }
-        let prompt = self.turn_tokens(&message);
-        self.answer(prompt, sampler, on_event, stop)
+        Ok(self.turn_tokens(&message))
+    }
+
+    /// Append `messages` to the conversation as if they had been sent and
+    /// answered: each message of the user or results of calls, then the
+    /// answer to it, written as the chat template writes them and
+    /// processed, without generating. The chat is then as if the last
+    /// answer had just been generated, for the next message to follow. A
+    /// conversation of another model, or saved as text, goes on here. The
+    /// tokens processed.
+    ///
+    /// An answer's reasoning is written only when the chat thinks
+    /// ([`ChatOptions::thinking`]): its generation prompt closes the
+    /// reasoning block otherwise. Every message must have its answer, and
+    /// results follow an answer. Not for Flint's and Inkling's built-in
+    /// formats (when their template isn't compiled into biv).
+    pub fn write(&mut self, messages: &[Message]) -> Result<usize, Error> {
+        let before = self.history.len();
+        let mut prompt: Option<Vec<TokenId>> = None;
+        for m in messages {
+            match m {
+                Message::User(_) | Message::Results(_) if prompt.is_some() => {
+                    return Err(Error::Template("a message without its answer".into()));
+                }
+                Message::User(u) => prompt = Some(self.user_prompt(u)?),
+                Message::Results(r) => prompt = Some(self.results_prompt(r)?),
+                Message::Answer(a) => {
+                    let Some(p) = prompt.take() else {
+                        return Err(Error::Template("an answer without a message".into()));
+                    };
+                    self.write_answer(p, a)?;
+                }
+            }
+        }
+        if prompt.is_some() {
+            return Err(Error::Template("a message without its answer".into()));
+        }
+        Ok(self.history.len() - before)
+    }
+
+    /// `prompt`, a turn's, processed with `answer` after it, as if the
+    /// model had generated it
+    fn write_answer(&mut self, prompt: Vec<TokenId>, answer: &Answer) -> Result<(), Error> {
+        let (tokens, end) = self.answer_tokens(answer)?;
+        let body = &tokens[..tokens.len() - end];
+        let n = prompt.len() + body.len();
+        if self.session.n_past() + n + 1 >= self.opts.context {
+            return Err(Error::ContextFull {
+                n_past: self.session.n_past(),
+                prompt: n,
+                context: self.opts.context,
+            });
+        }
+        self.pending.clear();
+        let mut all = prompt;
+        all.extend_from_slice(body);
+        self.prefill(&all);
+        self.history.extend_from_slice(&all);
+        self.pending = tokens[tokens.len() - end..].to_vec();
+        self.generated.extend_from_slice(&tokens);
+        self.lookup_run = 0;
+        self.calls = answer.calls.iter().map(|c| c.name.clone()).collect();
+        Ok(())
+    }
+
+    /// The tokens of `answer` as the model generates them after the
+    /// generation prompt, and how many of the last end it: those left
+    /// pending, as after [`Chat::answer`]
+    fn answer_tokens(&self, answer: &Answer) -> Result<(Vec<TokenId>, usize), Error> {
+        let reasoning = self
+            .opts
+            .thinking
+            .then(|| answer.reasoning.trim())
+            .filter(|r| !r.is_empty());
+        if let Some(t) = self.template {
+            let query = rt::Message::new(rt::Role::User, STAND_IN_QUERY);
+            let mut message = rt::Message::new(rt::Role::Assistant, answer.text.trim());
+            message.reasoning_content = Some(reasoning.unwrap_or("").to_string());
+            message.tool_calls = answer.calls.iter().map(ToolCall::to_template).collect();
+            // what follows the generation prompt
+            let prompt = self.render(t, core::slice::from_ref(&query), true)?;
+            let written = self.render(t, &[query.clone(), message], false)?;
+            let start = prompt.text().len();
+            if !written.text().starts_with(&prompt.text()) {
+                return Err(Error::Template(
+                    "an answer isn't written after the generation prompt".into(),
+                ));
+            }
+            let mut tokens = self.encode(&skip(&written, start));
+            // the model stops at its end token: what the template writes
+            // after it (a newline) is the next turn's
+            if let Some(i) = tokens.iter().rposition(|&t| self.is_end(t)) {
+                tokens.truncate(i + 1);
+            }
+            // the template's end of an answer, then the next message
+            let next = self.render(
+                t,
+                &[
+                    query.clone(),
+                    rt::Message::new(rt::Role::Assistant, STAND_IN_ANSWER),
+                    query,
+                ],
+                false,
+            )?;
+            let Some(after) = after(&next, STAND_IN_ANSWER) else {
+                return Err(Error::Template("an answer's text is not written".into()));
+            };
+            let end = overlap(&tokens, &self.encode(&after));
+            return Ok((tokens, end));
+        }
+        let Format::ChatMl { im_end } = self.format else {
+            return Err(Error::Template(
+                "a conversation can't be written in this model's built-in format".into(),
+            ));
+        };
+        // as the model writes it after `<think>\n`, or the empty block
+        let mut parts = Vec::new();
+        if self.opts.thinking {
+            parts.extend([Content(reasoning.unwrap_or("")), Template("\n</think>\n\n")]);
+        }
+        let text = answer.text.trim();
+        parts.push(Content(text));
+        for (i, c) in answer.calls.iter().enumerate() {
+            if i > 0 {
+                parts.push(Template("\n"));
+            } else if !text.is_empty() {
+                parts.push(Template("\n\n"));
+            }
+            parts.extend([
+                Template("<tool_call>\n<function="),
+                Content(&c.name),
+                Template(">\n"),
+            ]);
+            for (k, v) in &c.arguments {
+                parts.extend([
+                    Template("<parameter="),
+                    Content(k),
+                    Template(">\n"),
+                    Content(v),
+                    Template("\n</parameter>\n"),
+                ]);
+            }
+            parts.push(Template("</function>\n</tool_call>"));
+        }
+        let mut tokens = self.tok.encode_prompt(&parts);
+        tokens.push(im_end);
+        Ok((tokens, 1))
     }
 
     /// Process `prompt` and generate the answer
@@ -2372,6 +2580,163 @@ mod inkling_tests {
         assert_eq!(chat.template(), Some(compiled::Template::Inkling2));
         assert!(chat.controls_thinking() && chat.thinking_per_conversation());
         assert_eq!(tok.eog, [200006, 199999]);
+    }
+
+    /// The messages of the conversation with tools
+    fn tools_messages() -> Vec<Message> {
+        let call = |name: &str, k: &str, v: &str| ToolCall {
+            name: name.into(),
+            arguments: vec![(k.into(), v.into())],
+        };
+        let text = |t: &str| {
+            Message::Answer(Answer {
+                text: t.into(),
+                ..Default::default()
+            })
+        };
+        vec![
+            Message::User("What's the weather in Paris, and the time in Tokyo?".into()),
+            Message::Answer(Answer {
+                reasoning: "Two tools.".into(),
+                text: String::new(),
+                calls: vec![
+                    call("get_weather", "city", "Paris"),
+                    call("get_time", "timezone", "Asia/Tokyo"),
+                ],
+            }),
+            Message::Results(vec![
+                r#"{"temperature": 18, "condition": "light rain"}"#.into(),
+                r#"{"time": "2026-10-30T19:42:00+09:00"}"#.into(),
+            ]),
+            text("It is 18 °C with light rain in Paris, and 19:42 in Tokyo."),
+            Message::User("Thanks. Say it again in one short sentence.".into()),
+            text("Paris: 18 °C, rain; Tokyo: 19:42."),
+        ]
+    }
+
+    #[test]
+    fn inkling_conversation_written() {
+        let Some(tok) = tok() else {
+            std::eprintln!("no Inkling-2-Mini GGUF: skipped");
+            return;
+        };
+        let opts = ChatOptions {
+            system: Some("You are a helpful assistant.".into()),
+            tools: vec![WEATHER.into(), TIME.into()],
+            ..Default::default()
+        };
+        // as generated, after the system prompt saved
+        let engine = Scripted::new(tok, &[]);
+        let mut chat = Chat::new(&engine, tok, opts.clone()).unwrap();
+        chat.save().unwrap();
+        let n = chat.write(&tools_messages()).unwrap();
+        let t = chat.transcript();
+        assert_eq!(t.tokens, TOOLS);
+        assert_eq!(
+            n,
+            TOOLS.len() - t.pending - chat.opening_tokens().unwrap().len()
+        );
+        assert_eq!(*engine.seq.borrow(), t.tokens[..t.tokens.len() - t.pending]);
+        // the next message follows as after the answers generated
+        let engine = Scripted::new(tok, &[TOOL_ANSWERS[2]]);
+        let mut chat = Chat::new(&engine, tok, opts.clone()).unwrap();
+        let mut messages = tools_messages();
+        messages.truncate(4);
+        chat.write(&messages).unwrap();
+        let s = turn(
+            &mut chat,
+            Some("Thanks. Say it again in one short sentence."),
+            &[],
+        );
+        assert_eq!(s.answer, "Paris: 18 °C, rain; Tokyo: 19:42.");
+        assert_eq!(chat.transcript().tokens, TOOLS);
+        // what can't be written
+        let bad = [Message::User("a".into()), Message::User("b".into())];
+        assert!(chat.write(&bad).is_err());
+        let builtin = ChatOptions {
+            builtin_format: true,
+            ..opts
+        };
+        let mut chat = Chat::new(&engine, tok, builtin).unwrap();
+        assert!(chat.write(&tools_messages()).is_err());
+    }
+
+    /// Qwen3.6's compiled template: a conversation written is as generated,
+    /// when the model writes its answers as the template does
+    #[test]
+    fn qwen_conversation_written() {
+        let Some(tok) = crate::tokenizer::tests::qwen36() else {
+            std::eprintln!("no Qwen3.6 GGUF: skipped");
+            return;
+        };
+        let tok = &tok;
+        for builtin_format in [false, true] {
+            for thinking in [true, false] {
+                let opts = ChatOptions {
+                    system: Some("You are a helpful assistant.".into()),
+                    tools: vec![WEATHER.into(), TIME.into()],
+                    builtin_format,
+                    thinking,
+                    ..Default::default()
+                };
+                qwen_written(tok, opts);
+            }
+        }
+    }
+
+    fn qwen_written(tok: &Tokenizer, opts: ChatOptions) {
+        // without thinking, the generation prompt has the reasoning block
+        let think = |a: &'static str, r: &'static str| {
+            if opts.thinking {
+                std::format!("{r}\n</think>\n\n{a}")
+            } else {
+                a.into()
+            }
+        };
+        let answers = [
+            think(
+                "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call><|im_end|>",
+                "Two tools.",
+            ),
+            think(
+                "It is 18 °C with light rain in Paris, and 19:42 in Tokyo.<|im_end|>",
+                "",
+            ),
+            think("Paris: 18 °C, rain; Tokyo: 19:42.<|im_end|>", ""),
+        ];
+        let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+        let engine = Scripted::new(tok, &answers);
+        let mut chat = Chat::new(&engine, tok, opts.clone()).unwrap();
+        assert_eq!(chat.template.is_some(), !opts.builtin_format);
+        chat.save().unwrap();
+        let messages = tools_messages();
+        turn(
+            &mut chat,
+            Some("What's the weather in Paris, and the time in Tokyo?"),
+            &[],
+        );
+        let Message::Results(r) = &messages[2] else {
+            unreachable!()
+        };
+        let r: Vec<&str> = r.iter().map(String::as_str).collect();
+        turn(&mut chat, None, &r);
+        turn(
+            &mut chat,
+            Some("Thanks. Say it again in one short sentence."),
+            &[],
+        );
+        let generated = chat.transcript();
+
+        let engine = Scripted::new(tok, &[]);
+        let mut chat = Chat::new(&engine, tok, opts).unwrap();
+        chat.save().unwrap();
+        chat.write(&messages).unwrap();
+        let written = chat.transcript();
+        assert_eq!(written, generated);
+        assert_eq!(
+            *engine.seq.borrow(),
+            written.tokens[..written.tokens.len() - written.pending]
+        );
     }
 
     #[test]

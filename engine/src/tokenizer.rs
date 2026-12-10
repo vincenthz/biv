@@ -1328,6 +1328,16 @@ pub(crate) mod tests {
         Some(Tokenizer::from_gguf_bytes(&head).unwrap())
     }
 
+    /// The tokenizer of Qwen3.6-35B-A3B's GGUF, from `BIV_QWEN36_GGUF` or the
+    /// Hugging Face cache, if there
+    pub(crate) fn qwen36() -> Option<Tokenizer> {
+        cached(
+            "BIV_QWEN36_GGUF",
+            "unsloth--Qwen3.6-35B-A3B-MTP-GGUF",
+            "Qwen3.6-35B-A3B-Q8_0.gguf",
+        )
+    }
+
     /// The tokenizer of Inkling-2-Mini's GGUF, from `BIV_INKLING2_GGUF` or the
     /// Hugging Face cache, if there
     pub(crate) fn inkling2() -> Option<Tokenizer> {
