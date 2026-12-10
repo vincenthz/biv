@@ -31,10 +31,11 @@ use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
 
 use crate::Error;
-use crate::engine::{DraftLogits, Engine, Session, Snapshot};
+use crate::engine::{DraftLogits, Engine, NO_PARTS, Session, Snapshot};
 use crate::memory::SessionMemory;
 use crate::prelude::*;
 use crate::sampler::Sampler;
+use crate::state::{self, Checkpoint, Rows};
 use crate::template::{self as compiled, rt};
 use crate::tokenizer::{PromptPart, StreamDecoder, TokenId, Tokenizer};
 pub use crate::transcript::Transcript;
@@ -903,16 +904,7 @@ impl<'m> Chat<'m> {
     /// is processed now, so that the prefix holds it.
     pub fn save(&mut self) -> Result<Prefix, Error> {
         if self.session.n_past() == 0 {
-            let system = match (self.template, self.format) {
-                (Some(t), _) => self.opening(t)?,
-                (None, Format::Inkling(_)) => self.inkling_system()?,
-                (None, _) => {
-                    let mut parts = Vec::new();
-                    let prompt = self.system_prompt();
-                    self.system_block(prompt.as_deref(), &mut parts);
-                    self.tok.encode_prompt(&parts)
-                }
-            };
+            let system = self.opening_tokens()?;
             if system.len() >= self.opts.context {
                 return Err(Error::ContextFull {
                     n_past: 0,
@@ -930,6 +922,113 @@ impl<'m> Chat<'m> {
             history: self.history.clone(),
             calls: self.calls.clone(),
         })
+    }
+
+    /// The tokens a conversation of this chat starts with, before its first
+    /// message: the system prompt, reasoning instructions and tools of
+    /// `opts`, as [`Chat::save`] processes them
+    pub fn opening_tokens(&self) -> Result<Vec<TokenId>, Error> {
+        Ok(match (self.template, self.format) {
+            (Some(t), _) => self.opening(t)?,
+            (None, Format::Inkling(_)) => self.inkling_system()?,
+            (None, _) => {
+                let mut parts = Vec::new();
+                let prompt = self.system_prompt();
+                self.system_block(prompt.as_deref(), &mut parts);
+                self.tok.encode_prompt(&parts)
+            }
+        })
+    }
+
+    /// See [`Engine::state_id`]: None when the conversation's state can't be
+    /// copied out in parts
+    pub fn state_id(&self) -> Option<String> {
+        self.engine.state_id()
+    }
+
+    /// The rows of the tokens `from..to` of the conversation's state, see
+    /// [`crate::state`]: those processed, up to [`Chat::n_past`]
+    pub fn state_rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        let id = self.engine.state_id().ok_or(NO_PARTS)?;
+        let mut rows = self.session.rows(from, to)?;
+        rows.set_id(&id);
+        Ok(rows)
+    }
+
+    /// The rest of the conversation's state after the tokens processed, see
+    /// [`crate::state`]
+    pub fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        let id = self.engine.state_id().ok_or(NO_PARTS)?;
+        let mut c = self.session.checkpoint()?;
+        c.set_id(&id);
+        c.set_tokens_hash(state::tokens_hash(&self.history));
+        Ok(c)
+    }
+
+    /// Replace the conversation with `transcript`, as
+    /// [`Chat::restore_transcript`] does, its state read back rather than
+    /// processed: `rows` of its tokens in order, then `checkpoint`, taken
+    /// after its first [`Checkpoint::n_past`] tokens. The tokens before the
+    /// first rows are processed (say a system prompt whose state wasn't
+    /// kept), and so are those after the checkpoint; the rows from the
+    /// checkpoint on are left. The state must come from an engine of the
+    /// same [`Chat::state_id`] and from these tokens: when it doesn't,
+    /// nothing changes. When rows turn out missing or of another size as
+    /// they come, the conversation is empty.
+    pub fn restore_state(
+        &mut self,
+        transcript: &Transcript,
+        rows: impl IntoIterator<Item = Result<Rows, Error>>,
+        checkpoint: Checkpoint,
+    ) -> Result<(), Error> {
+        let id = self.engine.state_id().ok_or(NO_PARTS)?;
+        if checkpoint.id() != id {
+            return Err(Error::Snapshot("taken from another model or backend"));
+        }
+        self.check_transcript(transcript)?;
+        let (processed, rest) = transcript.split();
+        let n = checkpoint.n_past();
+        if n > processed.len() || checkpoint.tokens_hash() != state::tokens_hash(&processed[..n]) {
+            return Err(Error::Snapshot("taken after other tokens"));
+        }
+        if self.session.n_past() > 0 {
+            self.reset()?;
+        }
+        let result = (|| {
+            let mut rows = rows.into_iter().peekable();
+            // the tokens before the first rows, processed
+            let first = match rows.peek() {
+                Some(Ok(r)) => r.from().min(n),
+                Some(Err(_)) => return Err(rows.next().expect("peeked").unwrap_err()),
+                None => n,
+            };
+            self.prefill(&processed[..first]);
+            while self.session.n_past() < n {
+                let r = rows
+                    .next()
+                    .ok_or(Error::Snapshot("rows missing before the checkpoint"))??;
+                if r.id() != id {
+                    return Err(Error::Snapshot("taken from another model or backend"));
+                }
+                if r.to() > n {
+                    return Err(Error::Snapshot("rows past the checkpoint"));
+                }
+                self.session.put_rows(r)?;
+            }
+            self.session.put_checkpoint(checkpoint)?;
+            self.prefill(&processed[n..]);
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.reset()?;
+            return Err(e);
+        }
+        self.history = processed.to_vec();
+        self.pending = rest.to_vec();
+        self.generated.clone_from(&transcript.generated);
+        self.lookup_run = 0;
+        self.calls.clear();
+        Ok(())
     }
 
     /// Go back to a saved conversation. Its system prompt, reasoning
@@ -972,6 +1071,23 @@ impl<'m> Chat<'m> {
     /// that made it up to rounding: its tokens were processed in other
     /// passes. Nothing changes when it doesn't fit.
     pub fn restore_transcript(&mut self, transcript: &Transcript) -> Result<(), Error> {
+        self.check_transcript(transcript)?;
+        if self.session.n_past() > 0 {
+            self.reset()?;
+        }
+        let (processed, rest) = transcript.split();
+        self.prefill(processed);
+        self.history = processed.to_vec();
+        self.pending = rest.to_vec();
+        self.generated.clone_from(&transcript.generated);
+        self.lookup_run = 0;
+        // not in a transcript: the results of its last calls go unnamed
+        self.calls.clear();
+        Ok(())
+    }
+
+    /// Whether `transcript` can be restored in this chat
+    fn check_transcript(&self, transcript: &Transcript) -> Result<(), Error> {
         let Transcript {
             tokens,
             pending,
@@ -999,17 +1115,6 @@ impl<'m> Chat<'m> {
                 context: self.opts.context,
             });
         }
-        if self.session.n_past() > 0 {
-            self.reset()?;
-        }
-        let (processed, rest) = transcript.split();
-        self.prefill(processed);
-        self.history = processed.to_vec();
-        self.pending = rest.to_vec();
-        self.generated.clone_from(generated);
-        self.lookup_run = 0;
-        // not in a transcript: the results of its last calls go unnamed
-        self.calls.clear();
         Ok(())
     }
 

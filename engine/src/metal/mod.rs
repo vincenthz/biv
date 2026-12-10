@@ -17,7 +17,9 @@ use objc2_metal::{
 };
 
 use crate::Error;
-use crate::engine::{Batch, DraftLogits, Engine, Pass, SeqId, Session, Snapshot, Work, insert};
+use crate::engine::{
+    Batch, DraftLogits, Engine, NO_PARTS, Pass, SeqId, Session, Snapshot, Work, insert,
+};
 use crate::memory::{DeviceMemory, ModelMemory, SessionMemory, Shape};
 use crate::model::{
     Config, DRAFT_CAP, DraftVocab, Experts, Ffn, Gating, Layer, Mixer, Model, copy_head_rows,
@@ -25,6 +27,7 @@ use crate::model::{
 use crate::ops::Weight;
 use crate::prelude::*;
 use crate::quant::GgmlType;
+use crate::state::{self, Checkpoint, Parts, Rows};
 use crate::tokenizer::TokenId;
 
 mod inkling;
@@ -1034,6 +1037,13 @@ impl Engine for MetalEngine<'_> {
         ]
     }
 
+    // not the batch size: it changes the rounding of the caches, not their layout
+    fn state_id(&self) -> Option<String> {
+        self.ink
+            .is_none()
+            .then(|| format!("metal f16 {:016x}", self.model.fingerprint()))
+    }
+
     fn new_batch(
         &self,
         tokens: usize,
@@ -1758,6 +1768,241 @@ impl Seq {
         self.slot = 0;
         self.n_past = n_past;
         self.verify_from = None;
+        Ok(())
+    }
+}
+
+impl Seq {
+    /// The MTP head's caches, which only grow
+    fn mtp_caches(&self) -> Option<(&Buffer, &Buffer, usize)> {
+        match &self.mtp {
+            Some(MtpState {
+                kv: LayerState::Attention { k, v, .. },
+                rows,
+                ..
+            }) => Some((k, v, *rows)),
+            Some(_) => unreachable!("the MTP head has an attention layer"),
+            None => None,
+        }
+    }
+
+    /// The caches of the layers attending to every position, in order
+    fn full_caches<'a>(&'a self, c: &'a Config) -> impl Iterator<Item = (&'a Buffer, &'a Buffer)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, ls)| match ls {
+                LayerState::Attention { k, v, ring: None } if !c.is_swa(i) => Some((k, v)),
+                _ => None,
+            })
+    }
+
+    /// See [`Session::rows`]
+    fn rows(&self, e: &MetalEngine<'_>, from: usize, to: usize) -> Result<Rows, Error> {
+        if e.ink.is_some() {
+            return Err(NO_PARTS);
+        }
+        assert!(self.verify_from.is_none(), "rows between verify and keep");
+        if from > to || to > self.n_past {
+            return Err(Error::Snapshot("rows past the tokens processed"));
+        }
+        let c = e.cfg();
+        let kv_row = 2 * c.n_head_kv * c.head_dim;
+        let (mf, mt) = state::mtp_rows(from, to);
+        let mtp = self.mtp_caches();
+        let n_full = self.full_caches(c).count();
+        let bytes = kv_row * (2 * n_full * (to - from) + mtp.map_or(0, |_| 2 * (mt - mf)));
+        let mut parts = Parts::with_capacity(bytes)?;
+        let mut rows = |buf: &Buffer, a: usize, b: usize| {
+            parts.push(|d| d.extend_from_slice(host_bytes(buf, a * kv_row, (b - a) * kv_row)))
+        };
+        for (k, v) in self.full_caches(c) {
+            rows(k, from, to);
+            rows(v, from, to);
+        }
+        if let Some((k, v, _)) = mtp {
+            rows(k, mf, mt);
+            rows(v, mf, mt);
+        }
+        Ok(Rows::new(from, to, mtp.is_some(), parts))
+    }
+
+    /// See [`Session::checkpoint`]: the rows the sliding windows see, the
+    /// delta net states of the current slot, the MTP head's last hidden state
+    fn checkpoint(&self, e: &MetalEngine<'_>) -> Result<Checkpoint, Error> {
+        if e.ink.is_some() {
+            return Err(NO_PARTS);
+        }
+        assert!(
+            self.verify_from.is_none(),
+            "checkpoint between verify and keep"
+        );
+        let c = e.cfg();
+        let kv_row = 2 * c.n_head_kv * c.head_dim;
+        let (conv_slot, s_slot) = e.slot_bytes();
+        let n_past = self.n_past;
+        let mut bytes = 0;
+        for (i, ls) in self.layers.iter().enumerate() {
+            bytes += match ls {
+                LayerState::Attention { ring, .. } if ring.is_some() || c.is_swa(i) => {
+                    2 * window_rows(c, i, n_past) * kv_row
+                }
+                LayerState::Attention { .. } => 0,
+                LayerState::DeltaNet { .. } => conv_slot + s_slot,
+            };
+        }
+        if self.mtp.is_some() {
+            bytes += 4 * c.n_embd;
+        }
+        let mut parts = Parts::with_capacity(bytes)?;
+        for (i, ls) in self.layers.iter().enumerate() {
+            match ls {
+                LayerState::Attention { k, v, ring } if ring.is_some() || c.is_swa(i) => {
+                    let first = n_past - window_rows(c, i, n_past);
+                    for buf in [k, v] {
+                        parts.push(|d| {
+                            for p in first..n_past {
+                                let row = ring.map_or(p, |r| p % r);
+                                d.extend_from_slice(host_bytes(buf, row * kv_row, kv_row));
+                            }
+                        });
+                    }
+                }
+                LayerState::Attention { .. } => {}
+                LayerState::DeltaNet { conv, s } => {
+                    parts.push(|d| {
+                        d.extend_from_slice(host_bytes(conv, self.slot * conv_slot, conv_slot))
+                    });
+                    parts.push(|d| d.extend_from_slice(host_bytes(s, self.slot * s_slot, s_slot)));
+                }
+            }
+        }
+        if let Some(m) = &self.mtp {
+            parts.push(|d| d.extend_from_slice(host_bytes(&m.last, 0, 4 * c.n_embd)));
+        }
+        Ok(Checkpoint::new(n_past, self.mtp.is_some(), parts))
+    }
+
+    /// See [`Session::put_rows`]
+    fn put_rows(&mut self, e: &MetalEngine<'_>, rows: Rows) -> Result<(), Error> {
+        if e.ink.is_some() {
+            return Err(NO_PARTS);
+        }
+        let (from, to) = (rows.from(), rows.to());
+        if from != self.n_past || self.verify_from.is_some() {
+            return Err(Error::Snapshot(
+                "rows that don't follow the tokens processed",
+            ));
+        }
+        if to > self.context {
+            return Err(Error::Snapshot("more tokens than the context holds"));
+        }
+        let c = e.cfg();
+        let kv_row = 2 * c.n_head_kv * c.head_dim;
+        let (mf, mt) = state::mtp_rows(from, to);
+        if let Some((_, _, rows_in)) = self.mtp_caches() {
+            if !rows.has_mtp() {
+                return Err(Error::Snapshot("no MTP history, for a drafting session"));
+            }
+            if rows_in != mf {
+                return Err(Error::Snapshot("the MTP head's rows don't follow"));
+            }
+        }
+        // the sizes first: nothing changes when they don't fit
+        let mut check = rows.reader();
+        for _ in 0..2 * self.full_caches(c).count() {
+            check.next((to - from) * kv_row)?;
+        }
+        if self.mtp.is_some() {
+            check.next((mt - mf) * kv_row)?;
+            check.next((mt - mf) * kv_row)?;
+        }
+        if self.mtp.is_some() || !rows.has_mtp() {
+            check.done()?;
+        }
+        let mut r = rows.reader();
+        for (k, v) in self.full_caches(c) {
+            for buf in [k, v] {
+                host_bytes(buf, from * kv_row, (to - from) * kv_row)
+                    .copy_from_slice(r.next((to - from) * kv_row)?);
+            }
+        }
+        if let Some((k, v, _)) = self.mtp_caches() {
+            for buf in [k, v] {
+                host_bytes(buf, mf * kv_row, (mt - mf) * kv_row)
+                    .copy_from_slice(r.next((mt - mf) * kv_row)?);
+            }
+        }
+        if let Some(m) = &mut self.mtp {
+            m.rows = mt;
+        }
+        self.n_past = to;
+        Ok(())
+    }
+
+    /// See [`Session::put_checkpoint`]: the delta net states go to slot 0
+    fn put_checkpoint(&mut self, e: &MetalEngine<'_>, cp: Checkpoint) -> Result<(), Error> {
+        if e.ink.is_some() {
+            return Err(NO_PARTS);
+        }
+        let n_past = cp.n_past();
+        if n_past != self.n_past || self.verify_from.is_some() {
+            return Err(Error::Snapshot(
+                "a checkpoint after other tokens than those processed",
+            ));
+        }
+        if self.mtp.is_some() && !cp.has_mtp() {
+            return Err(Error::Snapshot("no MTP history, for a drafting session"));
+        }
+        let c = e.cfg();
+        let kv_row = 2 * c.n_head_kv * c.head_dim;
+        let (conv_slot, s_slot) = e.slot_bytes();
+        let mut check = cp.reader();
+        for (i, ls) in self.layers.iter().enumerate() {
+            match ls {
+                LayerState::Attention { ring, .. } if ring.is_some() || c.is_swa(i) => {
+                    check.next(window_rows(c, i, n_past) * kv_row)?;
+                    check.next(window_rows(c, i, n_past) * kv_row)?;
+                }
+                LayerState::Attention { .. } => {}
+                LayerState::DeltaNet { .. } => {
+                    check.next(conv_slot)?;
+                    check.next(s_slot)?;
+                }
+            }
+        }
+        if self.mtp.is_some() {
+            check.next(4 * c.n_embd)?;
+        }
+        if self.mtp.is_some() || !cp.has_mtp() {
+            check.done()?;
+        }
+        let mut r = cp.reader();
+        for (i, ls) in self.layers.iter().enumerate() {
+            match ls {
+                LayerState::Attention { k, v, ring } if ring.is_some() || c.is_swa(i) => {
+                    let first = n_past - window_rows(c, i, n_past);
+                    for buf in [k, v] {
+                        let part = r.next((n_past - first) * kv_row)?;
+                        for (j, p) in (first..n_past).enumerate() {
+                            let row = ring.map_or(p, |r| p % r);
+                            host_bytes(buf, row * kv_row, kv_row)
+                                .copy_from_slice(&part[j * kv_row..(j + 1) * kv_row]);
+                        }
+                    }
+                }
+                LayerState::Attention { .. } => {}
+                LayerState::DeltaNet { conv, s } => {
+                    host_bytes(conv, 0, conv_slot).copy_from_slice(r.next(conv_slot)?);
+                    host_bytes(s, 0, s_slot).copy_from_slice(r.next(s_slot)?);
+                }
+            }
+        }
+        if let Some(m) = &mut self.mtp {
+            host_bytes(&m.last, 0, 4 * c.n_embd).copy_from_slice(r.next(4 * c.n_embd)?);
+            m.rows = n_past.saturating_sub(1);
+        }
+        self.slot = 0;
         Ok(())
     }
 }
@@ -2748,6 +2993,22 @@ impl Session for MetalSession<'_> {
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
         self.seq.restore(self.e, snapshot)
     }
+
+    fn rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        self.seq.rows(self.e, from, to)
+    }
+
+    fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        self.seq.checkpoint(self.e)
+    }
+
+    fn put_rows(&mut self, rows: Rows) -> Result<(), Error> {
+        self.seq.put_rows(self.e, rows)
+    }
+
+    fn put_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), Error> {
+        self.seq.put_checkpoint(self.e, checkpoint)
+    }
 }
 
 /// Sequences sharing one [`Scratch`], whose passes run together, see
@@ -2857,5 +3118,23 @@ impl Batch for MetalBatch<'_> {
     fn restore(&mut self, seq: SeqId, snapshot: &Snapshot) -> Result<(), Error> {
         let e = self.e;
         self.seq_mut(seq).restore(e, snapshot)
+    }
+
+    fn rows(&self, seq: SeqId, from: usize, to: usize) -> Result<Rows, Error> {
+        self.seq(seq).rows(self.e, from, to)
+    }
+
+    fn checkpoint(&self, seq: SeqId) -> Result<Checkpoint, Error> {
+        self.seq(seq).checkpoint(self.e)
+    }
+
+    fn put_rows(&mut self, seq: SeqId, rows: Rows) -> Result<(), Error> {
+        let e = self.e;
+        self.seq_mut(seq).put_rows(e, rows)
+    }
+
+    fn put_checkpoint(&mut self, seq: SeqId, checkpoint: Checkpoint) -> Result<(), Error> {
+        let e = self.e;
+        self.seq_mut(seq).put_checkpoint(e, checkpoint)
     }
 }

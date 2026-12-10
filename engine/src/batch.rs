@@ -29,6 +29,7 @@ use crate::Error;
 use crate::engine::{self, Batch, DraftLogits, Engine, Pass, SeqId, Session, Snapshot, Work};
 use crate::memory::{DeviceMemory, ModelMemory, SessionMemory};
 use crate::prelude::*;
+use crate::state::{Checkpoint, Rows};
 use crate::tokenizer::TokenId;
 
 /// How a [`serve`] scheduler batches
@@ -79,6 +80,7 @@ pub fn serve<R: Send>(
             draft_size: engine.draft_size(),
             model_memory: engine.model_memory(),
             numerics,
+            state_id: engine.state_id(),
         }),
     };
     Ok(std::thread::scope(|scope| {
@@ -111,6 +113,7 @@ struct Info {
     draft_size: usize,
     model_memory: ModelMemory,
     numerics: Vec<(&'static str, String)>,
+    state_id: Option<String>,
 }
 
 enum Request {
@@ -162,6 +165,26 @@ enum Request {
     Restore {
         seq: SeqId,
         snapshot: Snapshot,
+        reply: Sender<Result<(), Error>>,
+    },
+    Rows {
+        seq: SeqId,
+        from: usize,
+        to: usize,
+        reply: Sender<Result<Rows, Error>>,
+    },
+    Checkpoint {
+        seq: SeqId,
+        reply: Sender<Result<Checkpoint, Error>>,
+    },
+    PutRows {
+        seq: SeqId,
+        rows: Rows,
+        reply: Sender<Result<(), Error>>,
+    },
+    PutCheckpoint {
+        seq: SeqId,
+        checkpoint: Checkpoint,
         reply: Sender<Result<(), Error>>,
     },
 }
@@ -236,6 +259,10 @@ impl Engine for Handle {
 
     fn numerics(&self) -> Vec<(&'static str, String)> {
         self.info.numerics.clone()
+    }
+
+    fn state_id(&self) -> Option<String> {
+        self.info.state_id.clone()
     }
 }
 
@@ -347,6 +374,42 @@ impl Session for Proxy<'_> {
         self.n_past = snapshot.n_past();
         self.verify_from = None;
         Ok(())
+    }
+
+    fn rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        self.h.call(|reply| Request::Rows {
+            seq: self.seq,
+            from,
+            to,
+            reply,
+        })
+    }
+
+    fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        self.h.call(|reply| Request::Checkpoint {
+            seq: self.seq,
+            reply,
+        })
+    }
+
+    fn put_rows(&mut self, rows: Rows) -> Result<(), Error> {
+        let to = rows.to();
+        self.h.call(|reply| Request::PutRows {
+            seq: self.seq,
+            rows,
+            reply,
+        })?;
+        self.n_past = to;
+        self.verify_from = None;
+        Ok(())
+    }
+
+    fn put_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), Error> {
+        self.h.call(|reply| Request::PutCheckpoint {
+            seq: self.seq,
+            checkpoint,
+            reply,
+        })
     }
 }
 
@@ -528,6 +591,27 @@ impl Scheduler<'_, '_> {
                 reply,
             } => {
                 let _ = reply.send(b.restore(seq, &snapshot));
+            }
+            Request::Rows {
+                seq,
+                from,
+                to,
+                reply,
+            } => {
+                let _ = reply.send(b.rows(seq, from, to));
+            }
+            Request::Checkpoint { seq, reply } => {
+                let _ = reply.send(b.checkpoint(seq));
+            }
+            Request::PutRows { seq, rows, reply } => {
+                let _ = reply.send(b.put_rows(seq, rows));
+            }
+            Request::PutCheckpoint {
+                seq,
+                checkpoint,
+                reply,
+            } => {
+                let _ = reply.send(b.put_checkpoint(seq, checkpoint));
             }
         }
     }

@@ -876,6 +876,7 @@ impl<'a> Model<'a> {
             mtp: None,
             inv_freq: Vec::new(),
             inkling: Some(Box::new(inkling)),
+            fingerprint: g.fingerprint(),
         })
     }
 

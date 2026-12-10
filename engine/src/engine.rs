@@ -10,7 +10,11 @@ use crate::memory::{DeviceMemory, ModelMemory, SessionMemory};
 use crate::model::{Model, State, StateSnapshot};
 use crate::par;
 use crate::prelude::*;
+use crate::state::{Checkpoint, Rows};
 use crate::tokenizer::TokenId;
+
+/// The error of a backend that doesn't copy its state out in parts
+pub(crate) const NO_PARTS: Error = Error::Snapshot("this backend doesn't keep its state in parts");
 
 pub trait Engine {
     /// A new empty sequence able to hold `context` tokens, verifying up to
@@ -44,6 +48,15 @@ pub trait Engine {
     /// sizes, as (name, value) pairs. Equal pairs on the same code and model
     /// should give the same bits.
     fn numerics(&self) -> Vec<(&'static str, String)>;
+
+    /// What a sequence's state in parts ([`crate::state`]) depends on: the
+    /// backend's layout of it, and the model (a hash of its GGUF's metadata,
+    /// tensors' layout and first bytes). Rows and checkpoints go only to
+    /// sessions of an engine with the same id. None when the backend can't
+    /// copy its state out in parts.
+    fn state_id(&self) -> Option<String> {
+        None
+    }
 
     /// Sequences whose tokens go through the model together, in passes of up
     /// to `tokens` tokens of which up to `logits` have logits, when the
@@ -167,6 +180,30 @@ pub trait Batch {
 
     /// [`Session::restore`]
     fn restore(&mut self, seq: SeqId, snapshot: &Snapshot) -> Result<(), Error>;
+
+    /// [`Session::rows`]
+    fn rows(&self, seq: SeqId, from: usize, to: usize) -> Result<Rows, Error> {
+        let _ = (seq, from, to);
+        Err(NO_PARTS)
+    }
+
+    /// [`Session::checkpoint`]
+    fn checkpoint(&self, seq: SeqId) -> Result<Checkpoint, Error> {
+        let _ = seq;
+        Err(NO_PARTS)
+    }
+
+    /// [`Session::put_rows`]
+    fn put_rows(&mut self, seq: SeqId, rows: Rows) -> Result<(), Error> {
+        let _ = (seq, rows);
+        Err(NO_PARTS)
+    }
+
+    /// [`Session::put_checkpoint`]
+    fn put_checkpoint(&mut self, seq: SeqId, checkpoint: Checkpoint) -> Result<(), Error> {
+        let _ = (seq, checkpoint);
+        Err(NO_PARTS)
+    }
 }
 
 /// A [`Batch`] of sessions run one after another, for backends without one
@@ -260,6 +297,22 @@ impl Batch for Sequential<'_> {
     fn restore(&mut self, seq: SeqId, snapshot: &Snapshot) -> Result<(), Error> {
         self.seq_mut(seq).restore(snapshot)
     }
+
+    fn rows(&self, seq: SeqId, from: usize, to: usize) -> Result<Rows, Error> {
+        self.seq(seq).rows(from, to)
+    }
+
+    fn checkpoint(&self, seq: SeqId) -> Result<Checkpoint, Error> {
+        self.seq(seq).checkpoint()
+    }
+
+    fn put_rows(&mut self, seq: SeqId, rows: Rows) -> Result<(), Error> {
+        self.seq_mut(seq).put_rows(rows)
+    }
+
+    fn put_checkpoint(&mut self, seq: SeqId, checkpoint: Checkpoint) -> Result<(), Error> {
+        self.seq_mut(seq).put_checkpoint(checkpoint)
+    }
 }
 
 /// Put `item` in the first free place of `slab`, returning its index
@@ -320,6 +373,40 @@ pub trait Session {
     /// engine. The draft length may differ, but a drafting session needs a
     /// snapshot from a drafting one: the MTP head's history is part of it.
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Error>;
+
+    /// The rows of the tokens `from..to` (up to [`Session::n_past`]) of the
+    /// caches that only grow, see [`crate::state`]. Not between
+    /// [`Session::verify`] and [`Session::keep`].
+    fn rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        let _ = (from, to);
+        Err(NO_PARTS)
+    }
+
+    /// The rest of the state after the [`Session::n_past`] tokens, see
+    /// [`crate::state`]. Not between [`Session::verify`] and
+    /// [`Session::keep`].
+    fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        Err(NO_PARTS)
+    }
+
+    /// Put back `rows` of a session of an engine with the same
+    /// [`Engine::state_id`]. They start at [`Session::n_past`], which moves
+    /// to their end; the state is whole again only with
+    /// [`Session::put_checkpoint`], which must come next (or more rows). A
+    /// drafting session needs rows from a drafting one.
+    fn put_rows(&mut self, rows: Rows) -> Result<(), Error> {
+        let _ = rows;
+        Err(NO_PARTS)
+    }
+
+    /// Put back the rest of the state, from a checkpoint taken after
+    /// [`Session::n_past`] tokens: the state is then the one it was taken
+    /// from, when the rows before were put back or processed. Nothing
+    /// changes when it doesn't fit.
+    fn put_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), Error> {
+        let _ = checkpoint;
+        Err(NO_PARTS)
+    }
 }
 
 /// The MTP head's logits for a drafted token: `logits[i]` is for token
@@ -426,6 +513,10 @@ impl<T: Engine + ?Sized> Engine for &T {
         (**self).numerics()
     }
 
+    fn state_id(&self) -> Option<String> {
+        (**self).state_id()
+    }
+
     fn new_batch(
         &self,
         tokens: usize,
@@ -472,6 +563,10 @@ impl Engine for Model<'_> {
             ("kernels", crate::quant::kernels().into()),
             ("kv_cache", "f32".into()),
         ]
+    }
+
+    fn state_id(&self) -> Option<String> {
+        Some(format!("cpu f32 {:016x}", self.fingerprint()))
     }
 }
 
@@ -527,5 +622,21 @@ impl Session for CpuSession<'_> {
 
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
         self.state.restore(snapshot.data::<StateSnapshot>()?)
+    }
+
+    fn rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        self.state.rows(from, to)
+    }
+
+    fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        self.state.checkpoint()
+    }
+
+    fn put_rows(&mut self, rows: Rows) -> Result<(), Error> {
+        self.state.put_rows(rows)
+    }
+
+    fn put_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), Error> {
+        self.state.put_checkpoint(checkpoint)
     }
 }

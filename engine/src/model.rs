@@ -23,7 +23,7 @@
 //! the proposals through the trunk and [`Model::keep`] drops the rejected ones.
 
 use crate::Error;
-use crate::engine::{DraftLogits, Pass};
+use crate::engine::{DraftLogits, NO_PARTS, Pass};
 use crate::gguf::{Gguf, TensorInfo, need, tensor};
 #[cfg(not(any(feature = "std", test)))]
 use crate::math::Float;
@@ -32,6 +32,7 @@ use crate::ops::{self, Input, Weight, matmul_new};
 use crate::par::*;
 use crate::prelude::*;
 use crate::quant::{self, GgmlType};
+use crate::state::{self, Checkpoint, Parts, Rows};
 use crate::tokenizer::TokenId;
 use alloc::collections::VecDeque;
 
@@ -462,6 +463,8 @@ pub struct Model<'a> {
     pub(crate) memory: ModelMemory,
     /// the layers of `inkling2_loop` (then `layers` is empty)
     pub(crate) inkling: Option<Box<inkling::Inkling<'a>>>,
+    /// see [`Gguf::fingerprint`]
+    pub(crate) fingerprint: u64,
 }
 
 struct Loader<'g> {
@@ -723,7 +726,13 @@ impl<'a> Model<'a> {
             mtp,
             inv_freq,
             inkling: None,
+            fingerprint: g.fingerprint(),
         })
+    }
+
+    /// A hash of the GGUF it was loaded from, see [`Gguf::fingerprint`]
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     /// Whether the model can draft tokens for speculative decoding
@@ -1680,6 +1689,233 @@ impl State {
     }
 }
 
+impl State {
+    /// The caches that only grow, in order: each layer's that has one
+    /// (`Attention`, or an Inkling slot's), then the MTP head's
+    fn full_caches(&self) -> impl Iterator<Item = (&Vec<f32>, &Vec<f32>)> {
+        self.layers.iter().filter_map(LayerState::full)
+    }
+
+    /// See [`crate::engine::Session::rows`]
+    pub fn rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        assert!(self.verify.is_none(), "rows between verify and keep");
+        if from > to || to > self.n_past {
+            return Err(Error::Snapshot("rows past the tokens processed"));
+        }
+        let kd = self.kv_dim;
+        let (mf, mt) = state::mtp_rows(from, to);
+        let mtp = match &self.mtp {
+            Some(m) => Some(m.kv.full().ok_or(NO_PARTS)?),
+            None => None,
+        };
+        let n_full = self.full_caches().count();
+        let bytes = 4 * kd * (2 * n_full * (to - from) + mtp.map_or(0, |_| 2 * (mt - mf)));
+        let mut parts = Parts::with_capacity(bytes)?;
+        for (k, v) in self.full_caches() {
+            parts.push_f32(&k[from * kd..to * kd]);
+            parts.push_f32(&v[from * kd..to * kd]);
+        }
+        if let Some((k, v)) = mtp {
+            parts.push_f32(&k[mf * kd..mt * kd]);
+            parts.push_f32(&v[mf * kd..mt * kd]);
+        }
+        Ok(Rows::new(from, to, mtp.is_some(), parts))
+    }
+
+    /// See [`crate::engine::Session::checkpoint`]
+    pub fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        assert!(self.verify.is_none(), "checkpoint between verify and keep");
+        let (n_past, kd) = (self.n_past, self.kv_dim);
+        let wrows = window_rows(n_past, self.window);
+        let mut bytes = 0;
+        for ls in &self.layers {
+            bytes += 4 * ls.checkpoint_floats(wrows * kd);
+        }
+        if let Some(m) = &self.mtp {
+            bytes += 4 * m.last.len();
+        }
+        let mut parts = Parts::with_capacity(bytes)?;
+        let window = |parts: &mut Parts, c: &[f32], ring: usize| {
+            parts.push(|d| {
+                for p in n_past - wrows..n_past {
+                    for x in &c[(p % ring) * kd..][..kd] {
+                        d.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            })
+        };
+        for ls in &self.layers {
+            let (kv, conv) = match ls {
+                LayerState::Inkling { kv, conv, .. } => (&**kv, Some(conv)),
+                ls => (ls, None),
+            };
+            match kv {
+                LayerState::Attention { .. } => {}
+                LayerState::Window { k, v, ring } => {
+                    window(&mut parts, k, *ring);
+                    window(&mut parts, v, *ring);
+                }
+                LayerState::DeltaNet { conv, s, .. } => {
+                    parts.push_f32(conv);
+                    parts.push_f32(s);
+                }
+                LayerState::Inkling { .. } => unreachable!("a slot in a slot"),
+            }
+            if let Some(conv) = conv {
+                parts.push_f32(conv);
+            }
+        }
+        if let Some(m) = &self.mtp {
+            parts.push_f32(&m.last);
+        }
+        Ok(Checkpoint::new(n_past, self.mtp.is_some(), parts))
+    }
+
+    /// See [`crate::engine::Session::put_rows`]
+    pub fn put_rows(&mut self, rows: Rows) -> Result<(), Error> {
+        let (from, to, kd) = (rows.from(), rows.to(), self.kv_dim);
+        if from != self.n_past {
+            return Err(Error::Snapshot(
+                "rows that don't follow the tokens processed",
+            ));
+        }
+        if to > self.context {
+            return Err(Error::Snapshot("more tokens than the context holds"));
+        }
+        let (mf, mt) = state::mtp_rows(from, to);
+        if let Some(m) = &self.mtp {
+            if !rows.has_mtp() {
+                return Err(Error::Snapshot("no MTP history, for a drafting session"));
+            }
+            if m.kv.full().is_none() || m.rows != mf {
+                return Err(NO_PARTS);
+            }
+        }
+        // the sizes first: nothing changes when they don't fit
+        let mut check = rows.reader();
+        for _ in 0..2 * self.full_caches().count() {
+            check.next(4 * kd * (to - from))?;
+        }
+        if self.mtp.is_some() {
+            check.next(4 * kd * (mt - mf))?;
+            check.next(4 * kd * (mt - mf))?;
+        }
+        // a session that doesn't draft leaves the MTP head's rows out
+        if self.mtp.is_some() || !rows.has_mtp() {
+            check.done()?;
+        }
+        let mut r = rows.reader();
+        let put = |c: &mut Vec<f32>, r: &mut state::PartReader<'_>, a: usize, b: usize| {
+            c.truncate(a * kd);
+            c.resize(b * kd, 0.0);
+            r.next_f32(&mut c[a * kd..])
+        };
+        for ls in &mut self.layers {
+            if let Some((k, v)) = ls.full_mut() {
+                put(k, &mut r, from, to)?;
+                put(v, &mut r, from, to)?;
+            }
+        }
+        if let Some(m) = &mut self.mtp {
+            let (k, v) = m.kv.full_mut().expect("checked above");
+            put(k, &mut r, mf, mt)?;
+            put(v, &mut r, mf, mt)?;
+            m.rows = mt;
+        }
+        self.n_past = to;
+        self.verify = None;
+        Ok(())
+    }
+
+    /// See [`crate::engine::Session::put_checkpoint`]
+    pub fn put_checkpoint(&mut self, c: Checkpoint) -> Result<(), Error> {
+        let (n_past, kd) = (c.n_past(), self.kv_dim);
+        if n_past != self.n_past {
+            return Err(Error::Snapshot(
+                "a checkpoint after other tokens than those processed",
+            ));
+        }
+        if self.mtp.is_some() && !c.has_mtp() {
+            return Err(Error::Snapshot("no MTP history, for a drafting session"));
+        }
+        let wrows = window_rows(n_past, self.window);
+        // the sizes first: nothing changes when they don't fit
+        let mut check = c.reader();
+        for ls in &self.layers {
+            let (kv, conv) = match ls {
+                LayerState::Inkling { kv, conv, .. } => (&**kv, Some(conv)),
+                ls => (ls, None),
+            };
+            match kv {
+                LayerState::Attention { .. } => {}
+                LayerState::Window { ring, .. } => {
+                    if wrows > *ring {
+                        return Err(Error::Snapshot("a window larger than the session's"));
+                    }
+                    check.next(4 * wrows * kd)?;
+                    check.next(4 * wrows * kd)?;
+                }
+                LayerState::DeltaNet { conv, s, .. } => {
+                    check.next(4 * conv.len())?;
+                    check.next(4 * s.len())?;
+                }
+                LayerState::Inkling { .. } => unreachable!("a slot in a slot"),
+            }
+            if let Some(conv) = conv {
+                check.next(4 * conv.len())?;
+            }
+        }
+        if let Some(m) = &self.mtp {
+            check.next(4 * m.last.len())?;
+        }
+        if self.mtp.is_some() || !c.has_mtp() {
+            check.done()?;
+        }
+        let mut r = c.reader();
+        let window = |c: &mut [f32], r: &mut state::PartReader<'_>, ring: usize| {
+            let part = r.next(4 * wrows * kd)?;
+            for (i, p) in (n_past - wrows..n_past).enumerate() {
+                let row = &mut c[(p % ring) * kd..][..kd];
+                for (x, b) in row.iter_mut().zip(part[4 * i * kd..].chunks_exact(4)) {
+                    *x = f32::from_le_bytes(b.try_into().expect("4 bytes"));
+                }
+            }
+            Ok::<_, Error>(())
+        };
+        for ls in &mut self.layers {
+            let (kv, conv) = match ls {
+                LayerState::Inkling { kv, conv, saved } => {
+                    saved.clear();
+                    (&mut **kv, Some(conv))
+                }
+                ls => (ls, None),
+            };
+            match kv {
+                LayerState::Attention { .. } => {}
+                LayerState::Window { k, v, ring } => {
+                    window(k, &mut r, *ring)?;
+                    window(v, &mut r, *ring)?;
+                }
+                LayerState::DeltaNet { conv, s, saved } => {
+                    r.next_f32(conv)?;
+                    r.next_f32(s)?;
+                    saved.clear();
+                }
+                LayerState::Inkling { .. } => unreachable!("a slot in a slot"),
+            }
+            if let Some(conv) = conv {
+                r.next_f32(conv)?;
+            }
+        }
+        if let Some(m) = &mut self.mtp {
+            r.next_f32(&mut m.last)?;
+            m.rows = n_past.saturating_sub(1);
+        }
+        self.verify = None;
+        Ok(())
+    }
+}
+
 /// See [`State::snapshot`]
 pub struct StateSnapshot {
     n_past: usize,
@@ -1748,6 +1984,35 @@ fn window_rows(n_past: usize, window: usize) -> usize {
 }
 
 impl LayerState {
+    /// The caches that only grow, keys and values: an `Attention`'s, or an
+    /// Inkling slot's that is one
+    fn full(&self) -> Option<(&Vec<f32>, &Vec<f32>)> {
+        match self {
+            LayerState::Attention { k, v } => Some((k, v)),
+            LayerState::Inkling { kv, .. } => kv.full(),
+            _ => None,
+        }
+    }
+
+    fn full_mut(&mut self) -> Option<(&mut Vec<f32>, &mut Vec<f32>)> {
+        match self {
+            LayerState::Attention { k, v } => Some((k, v)),
+            LayerState::Inkling { kv, .. } => kv.full_mut(),
+            _ => None,
+        }
+    }
+
+    /// Floats of the layer's part of a checkpoint, a window's rows being
+    /// `window` floats
+    fn checkpoint_floats(&self, window: usize) -> usize {
+        match self {
+            LayerState::Attention { .. } => 0,
+            LayerState::Window { .. } => 2 * window,
+            LayerState::DeltaNet { conv, s, .. } => conv.len() + s.len(),
+            LayerState::Inkling { kv, conv, .. } => kv.checkpoint_floats(window) + conv.len(),
+        }
+    }
+
     /// The state after `n_past` tokens of `kv_dim` floats a row: the caches'
     /// first rows (they may hold more, left over from rejected tokens), or
     /// the rows a sliding window still sees

@@ -320,6 +320,38 @@ impl Gguf {
         Ok(())
     }
 
+    /// A hash of what makes the model what it is, without reading its
+    /// weights whole: the metadata, each tensor's name, shape, type and
+    /// offset, and its first bytes (two quantizations of the same model, or
+    /// two fine-tunes of the same layout, differ there). FNV-1a, 64 bits.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        for (k, v) in self.entries() {
+            eat(k.as_bytes());
+            eat(format!("{v:?}").as_bytes());
+        }
+        for name in &self.tensor_order {
+            let Some(info) = self.tensors.get(name) else {
+                continue;
+            };
+            eat(name.as_bytes());
+            for d in &info.dims {
+                eat(&d.to_le_bytes());
+            }
+            eat(format!("{:?}", info.ty).as_bytes());
+            eat(&info.offset.to_le_bytes());
+            let data = self.data(info);
+            eat(&data[..data.len().min(64)]);
+        }
+        h
+    }
+
     /// Whether the file has `key`
     pub fn contains(&self, key: &str) -> bool {
         self.metadata.contains(key) || self.extra.iter().any(|(k, _)| k == key)
