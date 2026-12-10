@@ -357,6 +357,7 @@ impl<'a> Model<'a> {
             .map(|i| cfg.rope_base.powf(-2.0 * i as f32 / cfg.n_rot as f32))
             .collect();
         Ok(Model {
+            fingerprint: g.fingerprint(),
             memory: ModelMemory::from_gguf(g, &cfg, false),
             tok_embd,
             output_norm: Vec::new(),

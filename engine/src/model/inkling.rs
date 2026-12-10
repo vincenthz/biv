@@ -879,6 +879,7 @@ impl<'a> Model<'a> {
             inkling: Some(Box::new(inkling)),
             qwen4exp: None,
             control: None,
+            fingerprint: g.fingerprint(),
         })
     }
 
