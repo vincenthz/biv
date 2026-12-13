@@ -1204,7 +1204,8 @@ extern "C" __global__ void rms_norm(const NormArgs a) {
             const int i = tid + nt * j;
             if (i < a.n) {
                 float e = v[j] * (scale * w[i]);
-                if (a.gated) e *= silu(g[i]);
+                if (a.gated == 1) e *= silu(g[i]);
+                else if (a.gated == 2) e *= sigmoid(g[i]);
                 out[i] = e;
             }
         }
@@ -1222,7 +1223,8 @@ extern "C" __global__ void rms_norm(const NormArgs a) {
     const float scale = 1.f / sqrtf(ss / (float) a.n + a.eps);
     for (int i = tid; i < a.n; i += nt) {
         float e = x[i] * (scale * w[i]);
-        if (a.gated) e *= silu(g[i]);
+        if (a.gated == 1) e *= silu(g[i]);
+        else if (a.gated == 2) e *= sigmoid(g[i]);
         out[i] = e;
     }
 }
@@ -1848,10 +1850,11 @@ extern "C" __global__ void moe_sort(const SortArgs a) {
     }
 }
 
-struct CombineArgs { u64 x; u64 out; u64 weights; u64 shared; u64 gate; int n_embd; int k; int mode; int pad; };
+struct CombineArgs { u64 x; u64 out; u64 weights; u64 shared; u64 gate; int n_embd; int k; int mode; int write; };
 
-// x[t] += sum_j weights[t*k + j] * out[t*k + j], plus the shared expert's
-// output: mode 0 none, 1 times sigmoid(gate[t]), 2 as it is
+// x[t] (+)= sum_j weights[t*k + j] * out[t*k + j], plus the shared expert's
+// output: mode 0 none, 1 times sigmoid(gate[t]), 2 as it is. write 0 adds to x,
+// 1 overwrites x.
 extern "C" __global__ void moe_combine(const CombineArgs a) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (d >= a.n_embd) return;
@@ -1864,8 +1867,14 @@ extern "C" __global__ void moe_combine(const CombineArgs a) {
     } else if (a.mode == 2) {
         acc += shared[(size_t) t * a.n_embd + d];
     }
-    ((float *) a.x)[(size_t) t * a.n_embd + d] += acc;
+    if (a.write) {
+        ((float *) a.x)[(size_t) t * a.n_embd + d] = acc;
+    } else {
+        ((float *) a.x)[(size_t) t * a.n_embd + d] += acc;
+    }
 }
 
 // inkling2_loop
 #include "inkling.cu"
+// qwen4exp
+#include "qwen4exp.cu"

@@ -442,6 +442,7 @@ kernels! {
     QsaQuery => "qsa_query",
     QsaScore => "qsa_score",
     QsaSelect => "qsa_select",
+    Q4MtpInput => "q4_mtp_input",
     AttnSel => "attn_sel",
     RmsNormSig => "rms_norm_sig",
     FillZero => "fill_zero",
@@ -1121,7 +1122,9 @@ impl Engine for MetalEngine<'_> {
     // a verify pass of 5 tokens costs 1.75x one of 1 (the matmul kernels read
     // the weights once for 8 tokens); 5 drafts are about as fast, 3 and 6 slower
     fn draft_size(&self) -> usize {
-        4
+        // qwen4exp's MTP head is a 256-expert MoE layer trained for one step:
+        // 1 draft gives the best decode rate on Apple Silicon
+        if self.q4.is_some() { 1 } else { 4 }
     }
 
     fn description(&self) -> String {
@@ -1175,7 +1178,7 @@ impl Engine for MetalEngine<'_> {
         let tokens = tokens.max(1);
         Ok(Some(Box::new(MetalBatch {
             e: self,
-            s: Scratch::new(self, tokens, logits.clamp(1, tokens), self.mtp.is_some())?,
+            s: Scratch::new(self, tokens, logits.clamp(1, tokens), self.model.has_mtp())?,
             seqs: Vec::new(),
         })))
     }
@@ -1433,15 +1436,25 @@ fn moe_bytes(c: &Config, b: usize) -> Option<[usize; 9]> {
     ])
 }
 
+/// Floats per token of the hidden state fed into the MTP head: `hc * n_embd`
+/// for `qwen4exp`, else `n_embd`
+fn mtp_width(c: &Config) -> usize {
+    c.qwen4exp
+        .as_ref()
+        .map_or(c.n_embd, |q| q.hc_dim(c.n_embd))
+}
+
 /// Bytes of the buffers of [`MtpScratch`]: `emb`, `input`
 fn mtp_scratch_bytes(c: &Config, b: usize) -> [usize; 2] {
-    [4 * b * c.n_embd, 4 * b * 2 * c.n_embd]
+    let hc = c.qwen4exp.as_ref().map_or(1, |q| q.hc);
+    [4 * b * c.n_embd, 4 * b * hc * 2 * c.n_embd]
 }
 
 /// Bytes of the buffers of [`MtpState`] but its kv caches and head: `last`,
 /// `chain`, `verified`
 fn mtp_bytes(c: &Config, slots: usize) -> [usize; 3] {
-    [4 * c.n_embd, 4 * c.n_embd, 4 * slots * c.n_embd]
+    let w = mtp_width(c);
+    [4 * w, 4 * w, 4 * slots * w]
 }
 
 impl Shape<'_> {
@@ -1494,7 +1507,7 @@ impl Shape<'_> {
         let (window, ring) = (self.window_layers(), self.metal_ring(context, max_batch));
         let window_bytes = window * 2 * pages(self.metal_window_bytes(context, max_batch));
         let (q4_kv, q4_recurrent, q4_scratch, q4_per_token) =
-            qwen4exp::seq_bytes(c, context, slots, max_batch);
+            qwen4exp::seq_bytes(c, context, slots, max_batch, mtp);
         SessionMemory {
             // windows as long as the context grow with it
             kv: attention * 2 * pages(kv_bytes(context, self.kv_dim()))
@@ -1538,7 +1551,7 @@ impl Shape<'_> {
             .into_iter()
             .map(pages)
             .sum::<usize>();
-        bytes += qwen4exp::scratch_bytes(c, b)
+        bytes += qwen4exp::scratch_bytes(c, b, mtp)
             .into_iter()
             .map(pages)
             .sum::<usize>();
@@ -1646,7 +1659,7 @@ impl Scratch {
                 None
             },
             ink: inkling::InkScratch::new(e, &mut a, b)?,
-            q4: qwen4exp::Q4Scratch::new(e, &mut a, b)?,
+            q4: qwen4exp::Q4Scratch::new(e, &mut a, b, mtp)?,
         };
         debug_assert_eq!(a.bytes, e.model.shape().metal_scratch(b, logit_rows, mtp));
         Ok(s)
@@ -1730,7 +1743,12 @@ impl Seq {
         };
         let q4 = match &e.q4 {
             Some(_) => Some(Box::new(qwen4exp::Q4Seq::new(
-                e, &mut a, context, slots, max_batch,
+                e,
+                &mut a,
+                context,
+                slots,
+                max_batch,
+                mtp.is_some(),
             )?)),
             None => None,
         };
@@ -1763,9 +1781,9 @@ impl Seq {
         self.n_past = pos0 + n;
         // attention caches are overwritten from the new position
         if let Some(m) = &mut self.mtp {
-            let emb = e.cfg().n_embd;
+            let w = mtp_width(e.cfg());
             m.rows = m.rows.min(self.n_past - 1);
-            host(&m.last, 0, emb).copy_from_slice(host(&m.verified, (n - 1) * emb, emb));
+            host(&m.last, 0, w).copy_from_slice(host(&m.verified, (n - 1) * w, w));
         }
     }
 
@@ -1829,13 +1847,14 @@ impl Seq {
                 k: copy(k, 0, rows * kv_row)?,
                 v: copy(v, 0, rows * kv_row)?,
                 rows: *rows,
-                last: copy(last, 0, 4 * c.n_embd)?,
+                last: copy(last, 0, 4 * mtp_width(c))?,
             }),
             Some(_) => unreachable!("the MTP head has an attention layer"),
             None => None,
         };
+        let mtp_rows = self.mtp.as_ref().map(|m| m.rows);
         let q4 = match &self.q4 {
-            Some(q4) => Some(q4.snapshot(e, self.n_past, self.slot, &mut bytes)?),
+            Some(q4) => Some(q4.snapshot(e, self.n_past, self.slot, mtp_rows, &mut bytes)?),
             None => None,
         };
         Ok(Snapshot::new(
@@ -1873,15 +1892,18 @@ impl Seq {
                     _ => false,
                 })
             && match (&self.mtp, &snap.mtp) {
-                (Some(_), Some(m)) => m.k.len() == m.rows * kv_row && m.last.len() == 4 * c.n_embd,
+                (Some(_), Some(m)) => {
+                    m.k.len() == m.rows * kv_row && m.last.len() == 4 * mtp_width(c)
+                }
                 (Some(_), None) => {
                     return Err(Error::Snapshot("no MTP history, for a drafting session"));
                 }
                 (None, _) => true,
             };
+        let mtp_rows = snap.mtp.as_ref().map(|m| m.rows);
         let fits = fits
             && match (&self.q4, &snap.q4) {
-                (Some(q4), Some(sq)) => q4.fits(e, sq, n_past),
+                (Some(q4), Some(sq)) => q4.fits(e, sq, n_past, mtp_rows),
                 (None, None) => true,
                 _ => false,
             };
@@ -2496,6 +2518,9 @@ impl MetalEngine<'_> {
         n: usize,
         pick: &mut dyn FnMut(&DraftLogits<'_>) -> TokenId,
     ) -> Vec<TokenId> {
+        if let Some(g4) = &self.q4 {
+            return self.q4_draft(g4, s, seq, next, n, pick);
+        }
         let (Some(gm), Some(m), Some(ms)) = (&self.mtp, &seq.mtp, &s.mtp) else {
             return Vec::new();
         };

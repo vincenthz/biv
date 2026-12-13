@@ -122,6 +122,14 @@ struct QsaArgs {
     sel_stride: i32,
 }
 
+#[repr(C)]
+struct Q4MtpInputArgs {
+    e: i32,
+    hc: i32,
+    has_prev: i32,
+    eps: f32,
+}
+
 /// Whether the kernels take the geometry of the model
 pub(super) fn check(c: &Config, q: &Qwen4ExpConfig) -> Result<(), Error> {
     if q.idx_dim > 256 || !q.idx_dim.is_multiple_of(32) || c.n_rot > q.idx_dim {
@@ -214,9 +222,54 @@ struct Q4GpuLayer {
     ple: Option<GpuPle>,
 }
 
+impl Q4GpuLayer {
+    fn new(
+        device: &Device,
+        l: &crate::model::qwen4exp::Q4Layer<'_>,
+        e: usize,
+        hc: usize,
+    ) -> Result<Self, Error> {
+        Ok(Q4GpuLayer {
+            attn_hc: GpuHc::new(device, &l.attn_hc, e, hc)?,
+            ffn_hc: GpuHc::new(device, &l.ffn_hc, e, hc)?,
+            mixer: gpu_mixer(device, &l.mixer)?,
+            ffn: gpu_ffn(device, &l.ffn)?,
+            indexer: match &l.indexer {
+                Some(ix) => Some(GpuIndexer {
+                    q: wrap(device, &ix.q)?,
+                    k: wrap(device, &ix.k)?,
+                    q_norm: upload(device, &ix.q_norm)?,
+                    k_norm: upload(device, &ix.k_norm)?,
+                }),
+                None => None,
+            },
+            ple: match &l.ple {
+                Some(p) => Some(GpuPle {
+                    key: wrap(device, &p.key)?,
+                    value: wrap(device, &p.value)?,
+                    norm_key: upload(device, &p.norm_key)?,
+                    norm_query: upload(device, &p.norm_query)?,
+                    norm_conv: upload(device, &p.norm_conv)?,
+                    conv: upload(device, &p.conv)?,
+                }),
+                None => None,
+            },
+        })
+    }
+}
+
+pub(super) struct GpuQ4Mtp {
+    enorm: Buffer,
+    hnorm: Buffer,
+    eh_proj: GpuWeight,
+    layer: Q4GpuLayer,
+    head: GpuHc,
+}
+
 pub(super) struct GpuQ4 {
     layers: Vec<Q4GpuLayer>,
     head: GpuHc,
+    pub(super) mtp: Option<GpuQ4Mtp>,
 }
 
 impl GpuQ4 {
@@ -224,36 +277,22 @@ impl GpuQ4 {
         let (e, hc) = (c.n_embd, c.qwen4exp.as_ref().map_or(1, |q| q.hc));
         let mut layers = Vec::with_capacity(m.layers.len());
         for l in &m.layers {
-            layers.push(Q4GpuLayer {
-                attn_hc: GpuHc::new(device, &l.attn_hc, e, hc)?,
-                ffn_hc: GpuHc::new(device, &l.ffn_hc, e, hc)?,
-                mixer: gpu_mixer(device, &l.mixer)?,
-                ffn: gpu_ffn(device, &l.ffn)?,
-                indexer: match &l.indexer {
-                    Some(ix) => Some(GpuIndexer {
-                        q: wrap(device, &ix.q)?,
-                        k: wrap(device, &ix.k)?,
-                        q_norm: upload(device, &ix.q_norm)?,
-                        k_norm: upload(device, &ix.k_norm)?,
-                    }),
-                    None => None,
-                },
-                ple: match &l.ple {
-                    Some(p) => Some(GpuPle {
-                        key: wrap(device, &p.key)?,
-                        value: wrap(device, &p.value)?,
-                        norm_key: upload(device, &p.norm_key)?,
-                        norm_query: upload(device, &p.norm_query)?,
-                        norm_conv: upload(device, &p.norm_conv)?,
-                        conv: upload(device, &p.conv)?,
-                    }),
-                    None => None,
-                },
-            });
+            layers.push(Q4GpuLayer::new(device, l, e, hc)?);
         }
+        let mtp = match &m.mtp {
+            Some(mt) => Some(GpuQ4Mtp {
+                enorm: upload(device, &mt.enorm)?,
+                hnorm: upload(device, &mt.hnorm)?,
+                eh_proj: wrap(device, &mt.eh_proj)?,
+                layer: Q4GpuLayer::new(device, &mt.layer, e, hc)?,
+                head: GpuHc::new(device, &mt.head_hc, e, hc)?,
+            }),
+            None => None,
+        };
         Ok(GpuQ4 {
             layers,
             head: GpuHc::new(device, &m.head_hc, e, hc)?,
+            mtp,
         })
     }
 }
@@ -278,17 +317,19 @@ pub(super) struct Q4Scratch {
     iq: Buffer,
     sel: Buffer,
     count: Buffer,
+    /// the MTP layer's residual streams `[b][hc][e]`, keeping `res` intact
+    mtp_res: Option<Buffer>,
 }
 
 /// Bytes of the buffers of [`Q4Scratch`], in the order of its fields, for
 /// passes of `b` tokens; none for another model
-pub(super) fn scratch_bytes(c: &Config, b: usize) -> Vec<usize> {
+pub(super) fn scratch_bytes(c: &Config, b: usize, mtp: bool) -> Vec<usize> {
     let Some(q) = &c.qwen4exp else {
         return Vec::new();
     };
     let (e, hcd) = (c.n_embd, q.hc_dim(c.n_embd));
     let ple = q.ple.is_some() as usize;
-    vec![
+    let mut v = vec![
         4 * b * hcd,
         4 * b * hcd,
         4 * b * hcd,
@@ -302,7 +343,11 @@ pub(super) fn scratch_bytes(c: &Config, b: usize) -> Vec<usize> {
         4 * b * q.idx_heads * q.idx_dim,
         4 * b * sel_stride(q),
         4 * b,
-    ]
+    ];
+    if mtp {
+        v.push(4 * b * hcd);
+    }
+    v
 }
 
 impl Q4Scratch {
@@ -310,10 +355,12 @@ impl Q4Scratch {
         e: &MetalEngine<'_>,
         a: &mut Alloc<'_>,
         b: usize,
+        mtp: bool,
     ) -> Result<Option<Self>, Error> {
         if e.q4.is_none() {
             return Ok(None);
         }
+        let bytes = scratch_bytes(e.cfg(), b, mtp);
         let [
             res,
             xn,
@@ -328,7 +375,7 @@ impl Q4Scratch {
             iq,
             sel,
             count,
-        ] = scratch_bytes(e.cfg(), b)[..]
+        ] = bytes[..13]
         else {
             unreachable!("the buffers of Q4Scratch")
         };
@@ -346,6 +393,7 @@ impl Q4Scratch {
             iq: a.zeroed(iq)?,
             sel: a.zeroed(sel)?,
             count: a.zeroed(count)?,
+            mtp_res: if mtp { Some(a.zeroed(bytes[13])?) } else { None },
         }))
     }
 }
@@ -370,6 +418,8 @@ pub(super) struct Q4Seq {
     /// the tokens of the sequence, for the n-grams
     tokens: Vec<TokenId>,
     layers: Vec<Q4Slot>,
+    /// the MTP layer's sparse attention indexer caches, when drafting with QSA
+    mtp_qsa: Option<Q4Slot>,
     /// the scores of `QSA_ROWS` tokens' blocks
     score: Option<Buffer>,
 }
@@ -382,11 +432,12 @@ pub(super) fn seq_bytes(
     context: usize,
     slots: usize,
     max_batch: usize,
+    mtp: bool,
 ) -> (usize, usize, usize, usize) {
     let Some(q) = &c.qwen4exp else {
         return (0, 0, 0, 0);
     };
-    let n_qsa = q.qsa.iter().filter(|&&s| s).count();
+    let n_qsa = q.qsa.iter().filter(|&&s| s).count() + (mtp && q.mtp_qsa) as usize;
     let pools = q.pools(context);
     let kv = n_qsa * (pages(4 * context * q.idx_dim) + pages(4 * pools * q.idx_dim));
     let recurrent = q
@@ -409,6 +460,7 @@ impl Q4Seq {
         context: usize,
         slots: usize,
         max_batch: usize,
+        mtp: bool,
     ) -> Result<Self, Error> {
         let c = e.cfg();
         let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
@@ -425,7 +477,16 @@ impl Q4Seq {
                 _ => Q4Slot::Plain,
             });
         }
-        let score = match q.qsa.contains(&true) {
+        let mtp_qsa = if mtp && q.mtp_qsa {
+            Some(Q4Slot::Qsa {
+                idx: a.zeroed(4 * context * q.idx_dim)?,
+                pooled: a.zeroed(4 * q.pools(context) * q.idx_dim)?,
+            })
+        } else {
+            None
+        };
+        let has_qsa = q.qsa.contains(&true) || mtp_qsa.is_some();
+        let score = match has_qsa {
             true => Some(a.zeroed(4 * QSA_ROWS.min(max_batch.max(1)) * q.pools(context).max(1))?),
             false => None,
         };
@@ -436,6 +497,7 @@ impl Q4Seq {
         Ok(Q4Seq {
             tokens,
             layers,
+            mtp_qsa,
             score,
         })
     }
@@ -445,6 +507,7 @@ impl Q4Seq {
 /// history of the current slot, the tokens
 pub(super) struct Q4Snapshot {
     layers: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+    mtp_qsa: Option<(Vec<u8>, Vec<u8>)>,
     tokens: Vec<TokenId>,
 }
 
@@ -454,6 +517,7 @@ impl Q4Seq {
         e: &MetalEngine<'_>,
         n_past: usize,
         slot: usize,
+        mtp_rows: Option<usize>,
         bytes: &mut usize,
     ) -> Result<Q4Snapshot, Error> {
         let c = e.cfg();
@@ -477,18 +541,41 @@ impl Q4Seq {
                 }
             });
         }
+        let mtp_qsa = match (&self.mtp_qsa, mtp_rows) {
+            (Some(Q4Slot::Qsa { idx, pooled }), Some(rows)) => Some((
+                copy(idx, 0, 4 * rows * q.idx_dim)?,
+                copy(pooled, 0, 4 * (rows / q.kpool) * q.idx_dim)?,
+            )),
+            _ => None,
+        };
         *bytes += 4 * n_past;
         Ok(Q4Snapshot {
             layers,
+            mtp_qsa,
             tokens: self.tokens[..n_past].to_vec(),
         })
     }
 
     /// Whether `snap` is of this model's layers for `n_past` tokens
-    pub(super) fn fits(&self, e: &MetalEngine<'_>, snap: &Q4Snapshot, n_past: usize) -> bool {
+    pub(super) fn fits(
+        &self,
+        e: &MetalEngine<'_>,
+        snap: &Q4Snapshot,
+        n_past: usize,
+        mtp_rows: Option<usize>,
+    ) -> bool {
         let c = e.cfg();
         let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
-        snap.tokens.len() == n_past
+        let mtp_ok = match (&self.mtp_qsa, &snap.mtp_qsa, mtp_rows) {
+            (Some(Q4Slot::Qsa { .. }), Some((idx, pooled)), Some(rows)) => {
+                idx.len() == 4 * rows * q.idx_dim
+                    && pooled.len() == 4 * (rows / q.kpool) * q.idx_dim
+            }
+            (None, _, _) => true,
+            _ => false,
+        };
+        mtp_ok
+            && snap.tokens.len() == n_past
             && self.layers.len() == snap.layers.len()
             && self
                 .layers
@@ -521,6 +608,11 @@ impl Q4Seq {
                 }
                 _ => {}
             }
+        }
+        if let (Some(Q4Slot::Qsa { idx, pooled }), Some((si, sp))) = (&self.mtp_qsa, &snap.mtp_qsa)
+        {
+            host_bytes(idx, 0, si.len()).copy_from_slice(si);
+            host_bytes(pooled, 0, sp.len()).copy_from_slice(sp);
         }
         self.tokens.clear();
         self.tokens.extend_from_slice(&snap.tokens);
@@ -850,6 +942,98 @@ impl MetalEngine<'_> {
         out
     }
 
+    /// One `qwen4exp` layer over the `hc`-stream residual `res` of `n` tokens
+    #[allow(clippy::too_many_arguments)]
+    fn encode_q4_layer(
+        &self,
+        enc: &Encoder,
+        s: &Scratch,
+        qs: &Q4Scratch,
+        layer: &Q4GpuLayer,
+        res: B<'_>,
+        segs: &[Seg<'_>],
+        slots: &[(&Q4Slot, &Seg<'_>)],
+        score: &[Option<&Buffer>],
+        n: usize,
+    ) {
+        let e = self.cfg().n_embd;
+        let (x, h, y) = (B::at(&s.x), B::at(&s.h), B::at(&s.y));
+        self.encode_hc_mix(enc, qs, &layer.attn_hc, res, n, h);
+        let sel = layer
+            .indexer
+            .as_ref()
+            .map(|ix| self.encode_qsa(enc, s, qs, ix, slots, score));
+        self.encode_mixer(enc, s, &layer.mixer, segs, n, sel.as_deref());
+        self.encode_hc_combine(enc, qs, res, y, n);
+        self.encode_hc_mix(enc, qs, &layer.ffn_hc, res, n, h);
+        let out = match &layer.ffn {
+            GpuFfn::Dense { gate, up, down } => {
+                self.encode_dense_ffn(enc, s, gate, up, down, n, y);
+                y
+            }
+            GpuFfn::Moe(m) => {
+                Self::args(enc, &EltArgs { n: (n * e) as i32 });
+                Self::bind(enc, &[x]);
+                self.dispatch(
+                    enc,
+                    Kernel::FillZero,
+                    [(n * e).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                );
+                self.encode_moe(
+                    enc,
+                    s,
+                    &m.router,
+                    m.bias.as_ref(),
+                    [&m.gate, &m.up, &m.down],
+                    m.shared.as_ref(),
+                    n,
+                    x,
+                );
+                x
+            }
+        };
+        self.encode_hc_combine(enc, qs, res, out, n);
+    }
+
+    /// Build the `qwen4exp` MTP input rows `[rows * hc][2 * e]` in `ms.input`
+    #[allow(clippy::too_many_arguments)]
+    fn encode_q4_mtp_input(
+        &self,
+        enc: &Encoder,
+        gm: &GpuQ4Mtp,
+        ms: &MtpScratch,
+        embs: B<'_>,
+        rows: usize,
+        prev: Option<B<'_>>,
+        rest: B<'_>,
+    ) {
+        let c = self.cfg();
+        let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
+        Self::args(
+            enc,
+            &Q4MtpInputArgs {
+                e: c.n_embd as i32,
+                hc: q.hc as i32,
+                has_prev: prev.is_some() as i32,
+                eps: c.eps,
+            },
+        );
+        Self::bind(
+            enc,
+            &[
+                embs,
+                B::at(&gm.enorm),
+                prev.unwrap_or(rest),
+                rest,
+                B::at(&gm.hnorm),
+                B::at(&ms.input),
+            ],
+        );
+        self.dispatch(enc, Kernel::Q4MtpInput, [rows, 1, 1], [256, 1, 1], 0);
+    }
+
     /// A pass of `qwen4exp`, see [`MetalEngine::pass`]
     pub(super) fn q4_pass(
         &self,
@@ -884,6 +1068,14 @@ impl MetalEngine<'_> {
                 "verify of {len} tokens, {} at most",
                 seq.slots
             );
+            if let Some((vocab, buf)) = seq.mtp.as_mut().and_then(|m| m.head.as_mut()) {
+                let counted = if *pass == Pass::Verify { 1 } else { len };
+                let added = vocab.observe(tokens, counted);
+                let out = &self.model.output;
+                let rb = out.data.len() / out.rows;
+                let dst = host_bytes(buf, added.start * rb, added.len() * rb);
+                copy_head_rows(out, vocab.tokens(added), dst);
+            }
             for (t, &tok) in tokens.iter().enumerate() {
                 let row = &mut res_host[(row0 + t) * hcd..(row0 + t + 1) * hcd];
                 let (first, rest) = row.split_at_mut(e);
@@ -893,6 +1085,19 @@ impl MetalEngine<'_> {
                 }
             }
             let pos0 = seq.n_past;
+            let mtp_rows = seq
+                .mtp
+                .as_ref()
+                .map(|m| (m.rows, pos0 + len - 1))
+                .filter(|(first, end)| first < end);
+            if let (Some(ms), Some((first, end))) = (&s.mtp, mtp_rows) {
+                let start = first + 1 - pos0;
+                let dst = host(&ms.emb, row0 * e, (end - first) * e);
+                for (k, t) in (start..len).enumerate() {
+                    dst[k * e..(k + 1) * e]
+                        .copy_from_slice(&res_host[(row0 + t) * hcd..(row0 + t) * hcd + e]);
+                }
+            }
             let q4s = seq.q4.as_mut().expect("a qwen4exp sequence");
             q4s.tokens.truncate(pos0);
             q4s.tokens.extend_from_slice(tokens);
@@ -907,7 +1112,7 @@ impl MetalEngine<'_> {
                 row0,
                 n: len,
                 pos0,
-                mtp_rows: None,
+                mtp_rows,
                 logit0,
             });
             row0 += len;
@@ -924,8 +1129,12 @@ impl MetalEngine<'_> {
             s.logit_rows
         );
 
-        let (x, h, y, res) = (B::at(&s.x), B::at(&s.h), B::at(&s.y), B::at(&qs.res));
+        let (h, res) = (B::at(&s.h), B::at(&qs.res));
         self.submit(|enc| {
+            let scores: Vec<Option<&Buffer>> = items
+                .iter()
+                .map(|(seq, _, _)| seq.q4.as_ref().unwrap().score.as_ref())
+                .collect();
             for (i, layer) in g4.layers.iter().enumerate() {
                 let segs: Vec<Seg<'_>> = items
                     .iter()
@@ -951,46 +1160,7 @@ impl MetalEngine<'_> {
                     self.encode_ple(enc, qs, p, &slots, n);
                 }
 
-                self.encode_hc_mix(enc, qs, &layer.attn_hc, res, n, h);
-                let sel = layer.indexer.as_ref().map(|ix| {
-                    let score: Vec<Option<&Buffer>> = items
-                        .iter()
-                        .map(|(seq, _, _)| seq.q4.as_ref().unwrap().score.as_ref())
-                        .collect();
-                    self.encode_qsa(enc, s, qs, ix, &slots, &score)
-                });
-                self.encode_mixer(enc, s, &layer.mixer, &segs, n, sel.as_deref());
-                self.encode_hc_combine(enc, qs, res, y, n);
-                self.encode_hc_mix(enc, qs, &layer.ffn_hc, res, n, h);
-                let out = match &layer.ffn {
-                    GpuFfn::Dense { gate, up, down } => {
-                        self.encode_dense_ffn(enc, s, gate, up, down, n, y);
-                        y
-                    }
-                    GpuFfn::Moe(m) => {
-                        Self::args(enc, &EltArgs { n: (n * e) as i32 });
-                        Self::bind(enc, &[x]);
-                        self.dispatch(
-                            enc,
-                            Kernel::FillZero,
-                            [(n * e).div_ceil(256), 1, 1],
-                            [256, 1, 1],
-                            0,
-                        );
-                        self.encode_moe(
-                            enc,
-                            s,
-                            &m.router,
-                            m.bias.as_ref(),
-                            [&m.gate, &m.up, &m.down],
-                            m.shared.as_ref(),
-                            n,
-                            x,
-                        );
-                        x
-                    }
-                };
-                self.encode_hc_combine(enc, qs, res, out, n);
+                self.encode_q4_layer(enc, s, qs, layer, res, &segs, &slots, &scores, n);
                 // every stream steered
                 self.encode_cvec(enc, i, res, n * q.hc);
             }
@@ -1009,6 +1179,46 @@ impl MetalEngine<'_> {
             if logit_rows > 0 {
                 self.matmul(enc, &self.output, h, logit_rows, B::at(&s.logits));
             }
+
+            // enter the MTP rows completed by this pass, into `qs.mtp_res`
+            // so `qs.res` keeps the trunk's streams intact for `m.last`/`m.verified`
+            if let (Some(gm), Some(ms), Some(mtp_res)) = (&g4.mtp, &s.mtp, &qs.mtp_res) {
+                let mtp_res = B::at(mtp_res);
+                for ((seq, _, _), p) in items.iter().zip(&places) {
+                    let (Some(m), Some((first, end))) = (&seq.mtp, p.mtp_rows) else {
+                        continue;
+                    };
+                    let rows = end - first;
+                    let prev = (first < p.pos0).then(|| B::at(&m.last));
+                    let rest = res.f32_off((p.row0 + first.max(p.pos0) - p.pos0) * hcd);
+                    let embs = B(&ms.emb, 4 * p.row0 * e);
+                    self.encode_q4_mtp_input(enc, gm, ms, embs, rows, prev, rest);
+                    self.matmul(enc, &gm.eh_proj, B::at(&ms.input), rows * q.hc, mtp_res);
+                    let segs = [Seg {
+                        ls: &m.kv,
+                        row0: 0,
+                        n: rows,
+                        pos0: first,
+                        slot: seq.slot,
+                        slots: seq.slots,
+                        save: false,
+                        context: seq.context,
+                    }];
+                    let q4s = seq.q4.as_ref().expect("a qwen4exp sequence");
+                    let qslot = q4s.mtp_qsa.as_ref().unwrap_or(&Q4Slot::Plain);
+                    self.encode_q4_layer(
+                        enc,
+                        s,
+                        qs,
+                        &gm.layer,
+                        mtp_res,
+                        &segs,
+                        &[(qslot, &segs[0])],
+                        &[q4s.score.as_ref()],
+                        rows,
+                    );
+                }
+            }
         });
 
         items
@@ -1016,6 +1226,20 @@ impl MetalEngine<'_> {
             .zip(&places)
             .map(|((seq, _, pass), p)| {
                 seq.n_past += p.n;
+                if let Some(m) = &mut seq.mtp {
+                    if let Some((_, end)) = p.mtp_rows {
+                        m.rows = end;
+                    }
+                    let last = (p.row0 + p.n - 1) * hcd;
+                    host(&m.last, 0, hcd).copy_from_slice(host(&qs.res, last, hcd));
+                    if *pass == Pass::Verify {
+                        host(&m.verified, 0, p.n * hcd).copy_from_slice(host(
+                            &qs.res,
+                            p.row0 * hcd,
+                            p.n * hcd,
+                        ));
+                    }
+                }
                 if *pass == Pass::Verify {
                     seq.verify_from = Some(p.pos0);
                 }
@@ -1029,5 +1253,98 @@ impl MetalEngine<'_> {
                     .collect()
             })
             .collect()
+    }
+
+    /// Up to `n` tokens the `qwen4exp` MTP head predicts after `next`
+    pub(super) fn q4_draft(
+        &self,
+        g4: &GpuQ4,
+        s: &Scratch,
+        seq: &mut Seq,
+        next: TokenId,
+        n: usize,
+        pick: &mut dyn FnMut(&DraftLogits<'_>) -> TokenId,
+    ) -> Vec<TokenId> {
+        let (Some(gm), Some(m), Some(ms), Some(qs)) = (&g4.mtp, &seq.mtp, &s.mtp, &s.q4) else {
+            return Vec::new();
+        };
+        let c = self.cfg();
+        let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
+        let e = c.n_embd;
+        assert_eq!(
+            m.rows + 1,
+            seq.n_past,
+            "draft must follow a forward pass or keep"
+        );
+        let base = m.rows;
+        let n = n.min(seq.draft);
+        let mut drafts = Vec::with_capacity(n);
+        let mut tok = next;
+        let q4s = seq.q4.as_ref().expect("a qwen4exp sequence");
+        let qslot = q4s.mtp_qsa.as_ref().unwrap_or(&Q4Slot::Plain);
+        for i in 0..n.min(seq.context - base) {
+            self.model
+                .tok_embd
+                .dequantize_row(tok as usize, host(&ms.emb, 0, e));
+            self.submit(|enc| {
+                let hidden = if i == 0 { &m.last } else { &m.chain };
+                self.encode_q4_mtp_input(enc, gm, ms, B::at(&ms.emb), 1, None, B::at(hidden));
+                let chain = B::at(&m.chain);
+                self.matmul(enc, &gm.eh_proj, B::at(&ms.input), q.hc, chain);
+                let segs = [Seg {
+                    ls: &m.kv,
+                    row0: 0,
+                    n: 1,
+                    pos0: base + i,
+                    slot: seq.slot,
+                    slots: seq.slots,
+                    save: false,
+                    context: seq.context,
+                }];
+                self.encode_q4_layer(
+                    enc,
+                    s,
+                    qs,
+                    &gm.layer,
+                    chain,
+                    &segs,
+                    &[(qslot, &segs[0])],
+                    &[q4s.score.as_ref()],
+                    1,
+                );
+                self.encode_hc_mix(enc, qs, &gm.head, chain, 1, B::at(&s.h));
+                let head = match &m.head {
+                    Some((vocab, buf)) if !vocab.full() => Some(GpuWeight {
+                        buf: buf.clone(),
+                        offset: 0,
+                        rows: vocab.len(),
+                        ..self.output.clone()
+                    }),
+                    _ => None,
+                };
+                self.matmul(
+                    enc,
+                    head.as_ref().unwrap_or(&self.output),
+                    B::at(&s.h),
+                    1,
+                    B::at(&s.logits),
+                );
+            });
+            tok = match &m.head {
+                Some((vocab, _)) if !vocab.full() => pick(&DraftLogits {
+                    logits: host(&s.logits, 0, vocab.len()),
+                    tokens: Some(vocab.tokens(0..vocab.len())),
+                }),
+                _ => pick(&DraftLogits {
+                    logits: host(&s.logits, 0, c.n_vocab),
+                    tokens: None,
+                }),
+            };
+            drafts.push(tok);
+        }
+        if let Some(m) = &mut seq.mtp {
+            m.rows = base + 1;
+        }
+        drafts
     }
 }

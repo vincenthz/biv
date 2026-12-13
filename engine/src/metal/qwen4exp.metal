@@ -955,3 +955,63 @@ template [[host_name("attn_sel_split_" #hd "_" #g)]] kernel void attn_sel_split<
 ATTN_SEL_SPLIT(128, 1, 1, 2) ATTN_SEL_SPLIT(128, 2, 2, 2) ATTN_SEL_SPLIT(128, 4, 2, 2) ATTN_SEL_SPLIT(128, 6, 2, 3) ATTN_SEL_SPLIT(128, 8, 2, 4)
 ATTN_SEL_SPLIT(256, 1, 1, 2) ATTN_SEL_SPLIT(256, 2, 2, 2) ATTN_SEL_SPLIT(256, 4, 2, 2) ATTN_SEL_SPLIT(256, 6, 2, 3) ATTN_SEL_SPLIT(256, 8, 2, 4)
 ATTN_SEL_SPLIT(128, 12, 2, 6) ATTN_SEL_SPLIT(256, 12, 2, 6)
+
+// ---------------------------------------------------------------------------
+// qwen4exp MTP input: [enorm(emb) || hnorm(streams)_s] per stream
+
+struct Q4MtpInputArgs {
+    int e;
+    int hc;
+    int has_prev;
+    float eps;
+};
+
+kernel void q4_mtp_input(
+        constant Q4MtpInputArgs & a [[buffer(0)]],
+        device const float * embs  [[buffer(1)]],
+        device const float * enorm [[buffer(2)]],
+        device const float * prev  [[buffer(3)]],
+        device const float * rest  [[buffer(4)]],
+        device const float * hnorm [[buffer(5)]],
+        device       float * out   [[buffer(6)]],
+        uint   row  [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_position_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 partial[32];
+    const int t = (int) row;
+    const int e = a.e, hc = a.hc, hcd = hc * e;
+    device const float * er = embs + t * e;
+    device const float * hr = (a.has_prev && t == 0) ? prev : rest + (t - a.has_prev) * hcd;
+    float ss_e = 0.f;
+    for (int i = tid; i < e; i += ntg) {
+        ss_e += er[i] * er[i];
+    }
+    float ss_h = 0.f;
+    for (int j = tid; j < hcd; j += ntg) {
+        ss_h += hr[j] * hr[j];
+    }
+    float2 ss = float2(simd_sum(ss_e), simd_sum(ss_h));
+    if (ntg > 32) {
+        if (lane == 0) {
+            partial[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ss = lane < (ntg + 31) / 32 ? partial[lane] : float2(0.f);
+        ss = float2(simd_sum(ss.x), simd_sum(ss.y));
+    }
+    const float se = rsqrt(ss.x / e + a.eps);
+    const float sh = rsqrt(ss.y / hcd + a.eps);
+    device float * o = out + t * hc * 2 * e;
+    for (int i = tid; i < e; i += ntg) {
+        const float ev = er[i] * se * enorm[i];
+        for (int s = 0; s < hc; s++) {
+            o[s * 2 * e + i] = ev;
+        }
+    }
+    for (int j = tid; j < hcd; j += ntg) {
+        const int s = j / e, i = j % e;
+        o[s * 2 * e + e + i] = hr[j] * sh * hnorm[j];
+    }
+}

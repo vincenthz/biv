@@ -95,6 +95,7 @@ api! {
     graph_destroy: fn(RawGraph) = "cuGraphDestroy";
     memcpy_htod_async: fn(DevPtr, *const c_void, usize, RawStream) = "cuMemcpyHtoDAsync_v2";
     memcpy_dtoh_async: fn(*mut c_void, DevPtr, usize, RawStream) = "cuMemcpyDtoHAsync_v2";
+    memcpy_dtod_async: fn(DevPtr, DevPtr, usize, RawStream) = "cuMemcpyDtoDAsync_v2";
     event_create: fn(*mut RawEvent, c_uint) = "cuEventCreate";
     event_destroy: fn(RawEvent) = "cuEventDestroy_v2";
     event_record: fn(RawEvent, RawStream) = "cuEventRecord";
@@ -429,6 +430,16 @@ impl Driver {
             self.must(
                 unsafe { (self.api.memcpy_dtoh)(dst.as_mut_ptr().cast(), src, dst.len()) },
                 "cuMemcpyDtoH",
+            );
+        }
+    }
+
+    /// Queue a device-to-device copy on the current stream
+    pub(crate) fn copy_dtod(&self, dst: DevPtr, src: DevPtr, bytes: usize) {
+        if bytes > 0 {
+            self.must(
+                unsafe { (self.api.memcpy_dtod_async)(dst, src, bytes, current_stream()) },
+                "cuMemcpyDtoDAsync",
             );
         }
     }

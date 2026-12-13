@@ -550,7 +550,7 @@ impl Shape<'_> {
             recurrent: (swa + full) * sz(slots * self.ink_conv_bytes(ink))
                 + if ring.is_some() { window_bytes } else { 0 },
             draft_head: 0,
-            scratch: self.cuda_scratch(b, slots),
+            scratch: self.cuda_scratch(b, slots, false),
             // the logits of a verify pass and the embeddings of a pass, on the host
             transient: 4 * slots * c.n_vocab + 4 * b * c.n_embd,
             kv_per_token: (full + if ring.is_none() { swa } else { 0 }) * 2 * 2 * self.kv_dim(),
@@ -1398,7 +1398,7 @@ impl CudaEngine<'_> {
             n_embd: e as i32,
             k: k as i32,
             mode: 0,
-            pad: 0,
+            write: 0,
         };
         self.d.launch(
             self.ink().moe_sum,

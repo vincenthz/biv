@@ -25,6 +25,9 @@ usage: biv [options]
 
   -m, --model <path|name>   GGUF file, or a cached Hugging Face model as skelm
                             names it [default: hf.co/unsloth/Qwen3.8-27B-GGUF:Q4_1]
+      --mtp <path|name>     standalone MTP head GGUF (file, or a cached repo
+                            with an mtp-*.gguf); auto-detected next to the
+                            model when absent from the base file
   -p, --prompt <text>       answer one message and exit
   -s, --system <text>       system prompt
       --no-think            disable the reasoning block (Flint decides by itself;
@@ -43,7 +46,7 @@ usage: biv [options]
   -b, --batch <n>           prompt tokens per forward pass [default: 64 cpu, 512 gpu]
   -d, --draft <n>           tokens drafted per step by the model's MTP head for
                             speculative decoding, 0 to disable [default: 1 cpu,
-                            4 metal, 0 cuda (no drafts yet)]
+                            4 gpu (1 qwen4exp)]
   -l, --lookup <n>          tokens proposed per step from earlier text of the
                             conversation when the answer repeats it (quotes,
                             code edits), 0 to disable [default: 0]
@@ -86,6 +89,7 @@ struct Args {
     /// `biv bench`, with `--exact`
     bench: Option<bool>,
     model: String,
+    mtp: Option<String>,
     prompt: Option<String>,
     threads: Option<usize>,
     cpu: bool,
@@ -108,6 +112,7 @@ fn parse_args() -> Result<Args, String> {
         fingerprint: None,
         bench: None,
         model: DEFAULT_MODEL.to_string(),
+        mtp: None,
         prompt: None,
         threads: None,
         cpu: !cfg!(any(target_os = "macos", feature = "cuda")),
@@ -137,6 +142,7 @@ fn parse_args() -> Result<Args, String> {
         }
         match flag.as_str() {
             "-m" | "--model" => a.model = val()?,
+            "--mtp" => a.mtp = Some(val()?),
             "-p" | "--prompt" => a.prompt = Some(val()?),
             "-s" | "--system" => a.opts.system = Some(val()?),
             "--no-think" => a.opts.thinking = false,
@@ -333,7 +339,12 @@ fn make_engine<'m>(
         // that don't fit in the rest go to host memory
         use biv::memory::{Backend, Footprint};
         let context = opts.context.min(model.cfg.context_length);
-        let draft = opts.draft.unwrap_or(0).max(opts.lookup);
+        let default_draft = if model.has_mtp() {
+            if model.cfg.qwen4exp.is_some() { 1 } else { 4 }
+        } else {
+            0
+        };
+        let draft = opts.draft.unwrap_or(default_draft).max(opts.lookup);
         let footprint = Footprint::from_gguf(gguf)?;
         let backend = Backend::Cuda { max_batch: batch };
         // no estimate of a session the engine doesn't run
@@ -402,7 +413,20 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let path = hf::resolve(&args.model)?;
     let t0 = Instant::now();
-    let gguf = biv_cli::open_gguf(&path)?;
+    let mut gguf = biv_cli::open_gguf(&path)?;
+    let mtp_path = match &args.mtp {
+        Some(spec) => Some(hf::resolve_mtp(spec)?),
+        None if args.opts.draft != Some(0)
+            && biv::memory::Footprint::from_gguf(&gguf).is_ok_and(|f| !f.has_mtp) =>
+        {
+            hf::find_sibling_mtp(&path)
+        }
+        None => None,
+    };
+    if let Some(mtp) = &mtp_path {
+        biv_cli::attach_mtp(&mut gguf, mtp)?;
+    }
+    let gguf = gguf;
     let tok = Tokenizer::from_gguf(&gguf)?;
     let mut model = Model::load(&gguf)?;
     if !args.cvec_files.is_empty() {
@@ -439,8 +463,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         .name
         .clone()
         .unwrap_or_else(|| "model".into());
+    let mtp_note = match &mtp_path {
+        Some(p) => format!(
+            ", mtp {}",
+            p.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        None => String::new(),
+    };
     eprintln!(
-        "loaded {name} ({}) in {:.1}s: {} layers, {}",
+        "loaded {name} ({}{mtp_note}) in {:.1}s: {} layers, {}",
         path.file_name().unwrap_or_default().to_string_lossy(),
         t0.elapsed().as_secs_f32(),
         model.cfg.n_layer,

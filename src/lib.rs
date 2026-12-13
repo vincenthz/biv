@@ -83,6 +83,17 @@ pub fn open_gguf(path: impl AsRef<Path>) -> Result<Gguf, Error> {
     })
 }
 
+/// Attach a standalone MTP GGUF file (such as `mtp-Qwen4-35B-A3B-*.gguf`) to
+/// an already-opened base model [`Gguf`]
+pub fn attach_mtp(gguf: &mut Gguf, path: impl AsRef<Path>) -> Result<(), Error> {
+    let path = path.as_ref();
+    let shard: Shard = Box::new(map(path)?);
+    gguf.add_mtp(shard).map_err(|source| Error::Gguf {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// The tokenizer of a GGUF file, without the model: only the metadata at the
 /// start of the first shard is read from disk, not the tensors
 pub fn open_tokenizer(path: impl AsRef<Path>) -> Result<Tokenizer, Error> {

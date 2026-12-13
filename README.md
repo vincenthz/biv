@@ -19,7 +19,7 @@ Models architecture supported:
 * qwen35moe (supported Qwen3.6-35B-A3B)
 * flint
 * inkling2_loop (supported Inkling-2-Mini)
-* qwen4exp (supported Qwen3.8-Flash-Next GSQ-RCO, Qwen4-35B-A3B; Metal and CPU)
+* qwen4exp (supported Qwen3.8-Flash-Next GSQ-RCO, Qwen4-35B-A3B; Metal, CUDA and CPU)
 
 Note: It might support other models that use those model architectures.
 
@@ -82,17 +82,18 @@ pinned host memory that the GPU reads across the bus, so models larger than
 the GPU run, at the speed of the bus for that part. The token embeddings stay
 on the host. KV caches are f16, as on Metal.
 
-Not yet on CUDA: drafting with the MTP head (`--draft` gives the room to
-verify, `--lookup` works), sequences batched in one pass (they run one after
-another), and tuned kernels: decode reads the weights at about half the
-memory bandwidth, prefill uses no tensor cores. On an RTX 5080 (16 GB, PCIe 5),
-with `examples/compare.rs` (2 GB left for the session):
+Not yet on CUDA: sequences batched in one pass (they run one after another),
+and control vectors. MTP drafting (`--draft`) works for `qwen35`, `qwen35moe`,
+and `qwen4exp`. On an RTX 5080 (16 GB, PCIe 5), with `examples/compare.rs`
+(2 GB left for the session) and `biv` (`UD-Q4_K_XL`, 14.1 GB on the GPU +
+10.5 GB in host memory, n-gram table on the host):
 
-| model | weights on the GPU / host | prefill (~50 tokens) | decode |
+| model | weights on the GPU / host | prefill | decode |
 |---|---|---|---|
-| Qwen3.5-4B Q8_0 | 4.5 / 0 GB | 0.23 s | 105 tok/s |
-| Qwen3.8-27B Q4_1 | 13.0 / 3.5 GB | 1.8 s | 8.1 tok/s |
-| Qwen3.6-35B-A3B Q8_0 | 13.0 / 23.4 GB | 0.9 s | 21 tok/s |
+| Qwen3.5-4B Q8_0 | 4.5 / 0 GB | 0.23 s (~50 tok) | 105 tok/s |
+| Qwen3.8-27B Q4_1 | 12.8 / 4.0 GB | 1.8 s (~50 tok) | 11.4 tok/s (20 tok/s with `-d 4`) |
+| Qwen3.6-35B-A3B Q8_0 | 13.0 / 23.4 GB | 0.9 s (~50 tok) | 21 tok/s |
+| Qwen4-35B-A3B UD-Q4_K_XL | 14.1 / 10.5 GB | ~1090 tok/s (2330 tok) | 36.9 tok/s (43.3 tok/s with `-d 1`) |
 | Flint Q8_0 | 12.9 / 29.1 GB | 1.0 s | 24 tok/s |
 | Inkling-2-Mini Q8_0 | 12.2 / 15.2 GB | 0.48 s | 16 tok/s |
 
@@ -208,8 +209,8 @@ is Qwen3.8's; its GGUF has no MTP head.
 
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) has the same
 architecture (`qwen4exp`: 40 layers, 256 experts, 8 per token, plus a gated
-shared expert; the n-gram embeddings added by layer 1) and runs on Metal and the
-CPU. Its Q8_0 file (59.4 GB, 21.8 GB of it the n-gram table, which stays in
+shared expert; the n-gram embeddings added by layer 1) and runs on Metal,
+CUDA and the CPU. Its Q8_0 file (59.4 GB, 21.8 GB of it the n-gram table, which stays in
 host memory) decodes at about 55 tokens/s on an M2 Max and prefills 512 tokens
 at about 930 tokens/s (llama.cpp: 48 and 900); about 14 tokens/s on the CPU
 (llama.cpp: 9):
@@ -241,9 +242,18 @@ reasoning by an effort level in the system block, `off`, `low`, `high` (its
 default) and `xhigh`: `--no-think` is `off`, and `--effort medium`, which it
 doesn't have, is `high`. Its reasoning blocks have no newlines around them
 (`<think>…</think>`), and tool results go back in a `tool` role. Its MTP head
-(a separate `mtp-` file in ggml-org's repository, in the model's file in
-unsloth's) isn't used yet: it decodes
-without drafting.
+(a QSA MoE layer over the hyper-connection streams) loads automatically when
+embedded in the model's GGUF (as in unsloth's files) or when a sibling
+`mtp-*.gguf` sits next to the base model (as in ggml-org's repository), or
+explicitly with `--mtp <path|name>`. On an M2 Max, `-d 1` (the default for
+`qwen4exp`) decodes at about 67–69 tokens/s with ~90% draft acceptance on
+UD-Q4_K_XL and UD-Q5_K_S, against ~52–54 tokens/s without drafting:
+
+```sh
+hf download ggml-org/Qwen4-35B-A3B-GGUF mtp-Qwen4-35B-A3B-Q8_0.gguf
+./target/release/biv -m hf.co/ggml-org/Qwen4-35B-A3B-GGUF:Q8_0
+# or explicitly: --mtp hf.co/ggml-org/Qwen4-35B-A3B-GGUF:Q8_0
+```
 
 Control vectors steer the residual stream after each layer, as llama.cpp's do
 (every model but Inkling-2-Mini, on Metal and the CPU):
@@ -398,6 +408,7 @@ time either way (cpuid). Its features:
 | `engine/src/cuda/mod.rs` | CUDA backend: weight placement (device, then mapped host memory), per-sequence KV/recurrent state, the kernel launches of a forward pass |
 | `engine/src/cuda/kernels.cu` | matvec / matmul per quant type (32-value units dequantized per lane), the same over each expert's pairs, norm, rope + cache write, attention (online softmax, sinks, rings), conv and gated delta-net, expert routing, sorting and combining |
 | `engine/src/cuda/inkling.rs`, `inkling.cu` | `inkling2_loop` on CUDA: its passes, slots and kernels (depth mix, controllers, convs, split-K attention with relative positions, SITU), the core's experts placed on the device first |
+| `engine/src/cuda/qwen4exp.rs`, `qwen4exp.cu` | `qwen4exp` on CUDA: hyper-connection mixes, n-gram embeddings and dilated conv, QSA pooling / scoring / radix top-k / sparse attention, and MTP drafting |
 | `engine/src/cuda/driver.rs` | the CUDA driver API, loaded at run time; device and mapped host buffers |
 | `engine/build.rs` | with `cuda`: the kernels compiled by cudaforge / nvcc to PTX, assembled by ptxas |
 | `engine/src/tokenizer.rs` | byte-level BPE; the `qwen35`, `flint` and `inkling2` (o200k) pre-tokenizer regexes, matched by hand |
@@ -744,8 +755,6 @@ arrays went to memory and the kernel was slower than split-K.
   little: it saves one instruction per 32 products, while the per-block float
   scaling dominates.
 - Draft on the GPU without a round trip per token.
-- Qwen4's MTP head (a QSA layer over the hyper-connection streams, from a
-  separate GGUF or the model's own), and `qwen4exp` on CUDA.
 - A stronger drafter: DFlash2 (a 5-layer model reading 5 of the trunk's layers,
   drafting a 7-token block in one pass) keeps 3.1–3.3 tokens per step against
   2.8–2.9 for the MTP head in HyperQwen's measurements, at 1.2 GB read per step

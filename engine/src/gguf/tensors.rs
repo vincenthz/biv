@@ -253,6 +253,10 @@ node! {
         hnorm: Param,
         eh_proj: Param,
         shared_head_norm: Param,
+        /// `qwen4exp`: the hyper-connection mixer before the output head
+        hc_head_norm: Param,
+        hc_head_down: Param,
+        hc_head_up: Param,
     }
 }
 

@@ -260,6 +260,115 @@ impl Gguf {
         Ok(gguf)
     }
 
+    /// Attach a standalone MTP GGUF file (such as `mtp-Qwen4-35B-A3B-*.gguf`)
+    /// to this model: its `blk.*` tensors are added (replacing an existing
+    /// MTP block of the same index), while shared tensors like `token_embd`
+    /// and `output` and the base model's metadata stay the base model's.
+    pub fn add_mtp(&mut self, shard: Shard) -> Result<(), Error> {
+        let shard_idx = self.shards.len();
+        let buf = (*shard).as_ref();
+        let mut c = Cursor { buf, pos: 0 };
+        let (n_tensors, n_kv) = c.header()?;
+
+        let mut alignment = DEFAULT_ALIGNMENT;
+        let mut arch: Option<String> = None;
+        for _ in 0..n_kv {
+            let key = c.string()?;
+            let ty = c.u32()?;
+            match key.as_str() {
+                "general.alignment" => {
+                    if let Some(a) = c.value(ty)?.as_u64() {
+                        alignment = a;
+                    }
+                }
+                "general.architecture" => {
+                    if let Some(s) = c.value(ty)?.as_str() {
+                        arch = Some(String::from(s));
+                    }
+                }
+                _ => c.skip(ty)?,
+            }
+        }
+        if let (Some(base), Some(mtp)) = (&self.metadata.general.architecture, &arch)
+            && base != mtp
+        {
+            return Err(Error::UnsupportedModel("MTP file architecture mismatch"));
+        }
+
+        let mut infos = Vec::with_capacity(n_tensors as usize);
+        for _ in 0..n_tensors {
+            let name = c.string()?;
+            let n_dims = c.u32()? as usize;
+            let mut dims = Vec::with_capacity(n_dims);
+            for _ in 0..n_dims {
+                dims.push(c.u64()?);
+            }
+            let raw_ty = c.u32()?;
+            let Some(ty) = GgmlType::from_u32(raw_ty) else {
+                return Err(Error::UnknownTensorType {
+                    tensor: name,
+                    ty: raw_ty,
+                });
+            };
+            let offset = c.u64()?;
+            infos.push(TensorInfo {
+                name,
+                dims,
+                ty,
+                shard: shard_idx,
+                offset,
+            });
+        }
+
+        let data_start = (c.pos as u64).div_ceil(alignment) * alignment;
+        for info in &mut infos {
+            info.offset += data_start;
+            if info.offset as usize + info.n_bytes() > buf.len() {
+                return Err(Error::TensorOutOfBounds(info.name.clone()));
+            }
+        }
+
+        let mut mtp_blocks = Vec::new();
+        for info in &infos {
+            if let Some(rest) = info.name.strip_prefix("blk.")
+                && let Some((idx, tail)) = rest.split_once('.')
+                && tail == "nextn.eh_proj.weight"
+                && let Ok(i) = idx.parse::<usize>()
+            {
+                mtp_blocks.push(i);
+            }
+        }
+        if mtp_blocks.is_empty() {
+            return Err(Error::UnsupportedModel(
+                "MTP file has no nextn.eh_proj.weight tensor",
+            ));
+        }
+        for i in mtp_blocks {
+            if self
+                .tensors
+                .blk
+                .as_slice()
+                .get(i)
+                .is_some_and(|b| b.nextn.eh_proj.weight.is_some())
+            {
+                self.tensors.blk[i] = Block::default();
+                let prefix = format!("blk.{i}.");
+                self.tensor_order.retain(|n| !n.starts_with(&prefix));
+                self.tensors.extra.retain(|t| !t.name.starts_with(&prefix));
+            }
+        }
+
+        for info in infos {
+            if !info.name.starts_with("blk.") || self.tensors.get(&info.name).is_some() {
+                continue;
+            }
+            self.tensor_order.push(info.name.clone());
+            self.tensors.insert(info);
+        }
+        self.shards.push(shard);
+        Ok(())
+    }
+
     fn parse_shard(&mut self, shard: usize, buf: &[u8]) -> Result<(), Error> {
         let mut c = Cursor { buf, pos: 0 };
         let (n_tensors, n_kv) = c.header()?;
@@ -385,5 +494,113 @@ impl Gguf {
     pub fn data(&self, info: &TensorInfo) -> &[u8] {
         let start = info.offset as usize;
         &(*self.shards[info.shard]).as_ref()[start..start + info.n_bytes()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn make_gguf(arch: &str, block_count: u32, tensors: &[(&str, &[f32])]) -> Shard {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes()); // 2 kv pairs
+
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, arch);
+
+        push_str(&mut buf, &format!("{arch}.block_count"));
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&block_count.to_le_bytes());
+
+        let mut offset = 0u64;
+        for (name, vals) in tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&offset.to_le_bytes());
+            offset += (vals.len() * 4) as u64;
+        }
+        let align = DEFAULT_ALIGNMENT as usize;
+        let pad = (align - (buf.len() % align)) % align;
+        buf.resize(buf.len() + pad, 0);
+        for (_, vals) in tensors {
+            for v in *vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Box::new(buf)
+    }
+
+    #[test]
+    fn add_mtp_attaches_and_overrides_without_duplicating_shared_tensors() {
+        let base_shard = make_gguf(
+            "qwen4exp",
+            2,
+            &[
+                ("token_embd.weight", &[1.0, 2.0]),
+                ("output.weight", &[3.0, 4.0]),
+                ("blk.0.attn_q.weight", &[5.0]),
+                ("blk.1.attn_q.weight", &[6.0]),
+            ],
+        );
+        let mut g = Gguf::from_shards(vec![base_shard]).unwrap();
+        let fp_base = g.fingerprint();
+
+        let mtp1 = make_gguf(
+            "qwen4exp",
+            3,
+            &[
+                ("token_embd.weight", &[99.0, 99.0]),
+                ("output.weight", &[99.0, 99.0]),
+                ("blk.2.nextn.eh_proj.weight", &[10.0, 11.0]),
+                ("blk.2.nextn.hc_head_norm.weight", &[12.0]),
+            ],
+        );
+        g.add_mtp(mtp1).unwrap();
+        assert_eq!(g.metadata.qwen4exp.block_count, Some(2));
+        assert!(g.tensors.extra.is_empty());
+        assert_eq!(g.tensor_order.len(), 6);
+        // token_embd stays the base model's
+        assert_eq!(g.data(g.tensors.get("token_embd.weight").unwrap()), &[1.0f32.to_le_bytes(), 2.0f32.to_le_bytes()].concat()[..]);
+        assert!(g.tensors.blk[2].nextn.eh_proj.weight.is_some());
+        assert!(g.tensors.blk[2].nextn.hc_head_norm.weight.is_some());
+        assert_ne!(g.fingerprint(), fp_base);
+
+        // overriding with another standalone MTP file replaces blk.2 cleanly
+        let mtp2 = make_gguf(
+            "qwen4exp",
+            3,
+            &[
+                ("blk.2.nextn.eh_proj.weight", &[20.0, 21.0]),
+                ("blk.2.nextn.hc_head_norm.weight", &[22.0]),
+            ],
+        );
+        g.add_mtp(mtp2).unwrap();
+        assert_eq!(g.tensor_order.len(), 6);
+        assert!(g.tensors.extra.is_empty());
+        let eh = g.tensors.blk[2].nextn.eh_proj.weight.as_ref().unwrap();
+        assert_eq!(g.data(eh), &[20.0f32.to_le_bytes(), 21.0f32.to_le_bytes()].concat()[..]);
+    }
+
+    #[test]
+    fn add_mtp_rejects_wrong_arch_or_non_mtp() {
+        let base = make_gguf("qwen4exp", 2, &[("token_embd.weight", &[1.0])]);
+        let mut g = Gguf::from_shards(vec![base]).unwrap();
+
+        let wrong_arch = make_gguf("qwen35", 3, &[("blk.2.nextn.eh_proj.weight", &[1.0])]);
+        assert!(g.add_mtp(wrong_arch).is_err());
+
+        let no_mtp = make_gguf("qwen4exp", 2, &[("blk.0.attn_q.weight", &[1.0])]);
+        assert!(g.add_mtp(no_mtp).is_err());
     }
 }

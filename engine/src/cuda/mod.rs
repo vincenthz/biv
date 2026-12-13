@@ -9,13 +9,15 @@
 //! memory runs, at the speed of the bus for that part. The token embeddings
 //! stay on the host: a pass looks up its tokens' rows on the CPU.
 //!
-//! `inkling2_loop` runs through its own passes, in `inkling.rs`.
+//! `inkling2_loop` and `qwen4exp` run through their own passes, in
+//! `inkling.rs` and `qwen4exp.rs`.
 //!
-//! Not yet: the MTP head (sessions verify but don't draft) and batched
-//! sequences (a [`Batch`](crate::engine::Batch) runs them one after another).
+//! Not yet: batched sequences (a [`Batch`](crate::engine::Batch) runs them
+//! one after another).
 
 mod driver;
 mod inkling;
+mod qwen4exp;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -27,7 +29,9 @@ use driver::{Buf, DevPtr, Driver, Event, Func, Graph, HostBuf, Stream, driver, f
 use crate::Error;
 use crate::engine::{DraftLogits, Engine, Pass, Session, Snapshot};
 use crate::memory::{DeviceMemory, ModelMemory, SessionMemory, Shape};
-use crate::model::{Config, Experts, Ffn, Gating, Layer, Mixer, Model};
+use crate::model::{
+    Config, DRAFT_CAP, DraftVocab, Experts, Ffn, Gating, Mixer, Model, copy_head_rows,
+};
 use crate::ops::Weight;
 use crate::prelude::*;
 use crate::quant::GgmlType;
@@ -38,13 +42,15 @@ const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 const CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.cubin"));
 const ARCH: &str = env!("BIV_CUDA_ARCH");
 
-/// Whether the engine runs the model: all but the `inkling2_loop` models
-/// whose geometry the kernels don't take, and `qwen4exp` (CPU only for now)
+/// Whether the engine runs the model: all but the `inkling2_loop` and
+/// `qwen4exp` models whose geometry the kernels don't take
 pub(crate) fn supports(c: &Config) -> bool {
-    c.qwen4exp.is_none()
-        && c.inkling
+    c.inkling
+        .as_ref()
+        .is_none_or(|ink| inkling::check(c, ink).is_ok())
+        && c.qwen4exp
             .as_ref()
-            .is_none_or(|ink| inkling::check(c, ink).is_ok())
+            .is_none_or(|q| qwen4exp::check(c, q).is_ok())
 }
 
 /// Device memory [`CudaEngine::new`] leaves for the sessions
@@ -248,7 +254,7 @@ struct CombineArgs {
     n_embd: i32,
     k: i32,
     mode: i32,
-    pad: i32,
+    write: i32,
 }
 
 /// The weight types of the matmul kernels, in the order of their names
@@ -299,6 +305,7 @@ struct Kernels {
     moe_sort: Func,
     moe_combine: Func,
     ink: inkling::InkKernels,
+    q4: qwen4exp::Q4Kernels,
 }
 
 impl Kernels {
@@ -368,11 +375,13 @@ impl Kernels {
             moe_sort: f("moe_sort")?,
             moe_combine: f("moe_combine")?,
             ink: inkling::InkKernels::load(&f)?,
+            q4: qwen4exp::Q4Kernels::load(&f)?,
         })
     }
 }
 
 /// A weight matrix in memory the device reads
+#[derive(Clone)]
 struct GpuWeight {
     ty: usize,
     cols: usize,
@@ -457,6 +466,7 @@ enum GpuMixer {
         dt_bias: Buf,
         a: Buf,
         norm: Buf,
+        gate_sigmoid: bool,
     },
 }
 
@@ -490,6 +500,14 @@ struct GpuLayer {
     post_norm: Buf,
     mixer: GpuMixer,
     ffn: GpuFfn,
+}
+
+struct GpuMtp {
+    enorm: Buf,
+    hnorm: Buf,
+    eh_proj: GpuWeight,
+    layer: GpuLayer,
+    head_norm: Buf,
 }
 
 /// Where the weights go: the device while its budget lasts, else mapped host
@@ -527,7 +545,16 @@ fn largest_ffn(model: &Model<'_>) -> (usize, usize) {
     if let Some(m) = &model.inkling {
         experts = inkling::largest_experts(m);
     }
-    for l in &model.layers {
+    if let Some(m) = &model.qwen4exp {
+        let (d, x) = qwen4exp::largest_ffn(m);
+        dense = dense.max(d);
+        experts = experts.max(x);
+    }
+    for l in model
+        .layers
+        .iter()
+        .chain(model.mtp.as_ref().map(|m| &m.layer))
+    {
         match &l.ffn {
             Ffn::Dense { gate, up, down } => dense = dense.max(w(gate).max(w(up)).max(w(down))),
             Ffn::Moe(m) => {
@@ -705,16 +732,24 @@ impl Placer {
     }
 
     /// The attention or delta net weights of a layer
-    fn mixer(&mut self, l: &Layer<'_>) -> Result<GpuMixer, Error> {
-        Ok(match &l.mixer {
+    fn mixer(&mut self, mixer: &Mixer<'_>) -> Result<GpuMixer, Error> {
+        let dry = self.dry;
+        let f32_buf = move |v: &[f32]| -> Result<Buf, Error> {
+            if dry {
+                Ok(Buf::none())
+            } else {
+                Buf::from_f32(v)
+            }
+        };
+        Ok(match mixer {
             Mixer::Attention(a) => GpuMixer::Attention {
                 wq: self.weight(&a.wq)?,
                 wk: self.weight(&a.wk)?,
                 wv: self.weight(&a.wv)?,
                 wo: self.weight(&a.wo)?,
-                q_norm: Buf::from_f32(&a.q_norm)?,
-                k_norm: Buf::from_f32(&a.k_norm)?,
-                sinks: a.sinks.as_deref().map(Buf::from_f32).transpose()?,
+                q_norm: f32_buf(&a.q_norm)?,
+                k_norm: f32_buf(&a.k_norm)?,
+                sinks: a.sinks.as_deref().map(f32_buf).transpose()?,
                 rope: a.rope,
                 window: a.window,
             },
@@ -724,18 +759,27 @@ impl Placer {
                 wbeta: self.weight(&d.wbeta)?,
                 walpha: self.weight(&d.walpha)?,
                 wout: self.weight(&d.wout)?,
-                conv1d: Buf::from_f32(&d.conv1d)?,
-                dt_bias: Buf::from_f32(&d.dt_bias)?,
-                a: Buf::from_f32(&d.a)?,
-                norm: Buf::from_f32(&d.norm)?,
+                conv1d: f32_buf(&d.conv1d)?,
+                dt_bias: f32_buf(&d.dt_bias)?,
+                a: f32_buf(&d.a)?,
+                norm: f32_buf(&d.norm)?,
+                gate_sigmoid: d.gate_sigmoid,
             },
         })
     }
 
     /// The feed-forward weights of a layer but its experts', which go after
     /// every layer's
-    fn ffn(&mut self, l: &Layer<'_>) -> Result<GpuFfn, Error> {
-        Ok(match &l.ffn {
+    fn ffn(&mut self, ffn: &Ffn<'_>) -> Result<GpuFfn, Error> {
+        let dry = self.dry;
+        let f32_buf = move |v: &[f32]| -> Result<Buf, Error> {
+            if dry {
+                Ok(Buf::none())
+            } else {
+                Buf::from_f32(v)
+            }
+        };
+        Ok(match ffn {
             Ffn::Dense { gate, up, down } => GpuFfn::Dense {
                 gate: self.weight(gate)?,
                 up: self.weight(up)?,
@@ -764,7 +808,7 @@ impl Placer {
                     buf: router.buf.clone(),
                 };
                 GpuFfn::Moe(Box::new(GpuMoe {
-                    bias: m.bias.as_deref().map(Buf::from_f32).transpose()?,
+                    bias: m.bias.as_deref().map(f32_buf).transpose()?,
                     gate: none(&m.gate),
                     up: none(&m.up),
                     down: none(&m.down),
@@ -781,6 +825,7 @@ pub struct CudaEngine<'m> {
     d: &'static Driver,
     k: Kernels,
     layers: Vec<GpuLayer>,
+    mtp: Option<GpuMtp>,
     output_norm: Buf,
     output: GpuWeight,
     inv_freq: Buf,
@@ -789,6 +834,8 @@ pub struct CudaEngine<'m> {
     name: String,
     /// the layers of `inkling2_loop` (then `layers` is empty)
     ink: Option<inkling::GpuInkling>,
+    /// the layers of `qwen4exp` (then `layers` is empty)
+    q4: Option<qwen4exp::GpuQ4>,
     /// bytes of weights on the device, and in mapped host memory
     weights_device: usize,
     weights_host: usize,
@@ -840,8 +887,8 @@ impl<'m> CudaEngine<'m> {
         if let Some(ink) = &c.inkling {
             inkling::check(c, ink)?;
         }
-        if c.qwen4exp.is_some() {
-            return Err(backend("cuda: qwen4exp runs on the cpu only for now"));
+        if let Some(q) = &c.qwen4exp {
+            qwen4exp::check(c, q)?;
         }
         if model.control.is_some() {
             return Err(backend("cuda: control vectors run on the cpu only for now"));
@@ -874,6 +921,9 @@ impl<'m> CudaEngine<'m> {
         }
         let k = Kernels::load(d)?;
         d.max_shared(k.attn, ATTN_WARPS * c.head_dim * 4)?;
+        if c.qwen4exp.is_some() {
+            d.max_shared(k.q4.attn_sel, ATTN_WARPS * c.head_dim * 4)?;
+        }
 
         let params = 4 * model.memory.params;
         let (free, _) = d.memory_info();
@@ -889,7 +939,7 @@ impl<'m> CudaEngine<'m> {
                 arena,
             };
             // the room of the stage, when the weights don't all fit
-            if model.memory.weights > p.budget {
+            if model.memory.weights + model.memory.mtp_weights > p.budget {
                 p.budget = p.budget.saturating_sub(stage_bytes(largest_ffn(model)));
             }
             p
@@ -901,17 +951,23 @@ impl<'m> CudaEngine<'m> {
             n => Buf::mapped_uninit(n).ok().map(|b| (Arc::new(b), 0)),
         };
         let mut placer = placer(false, arena);
-        let (output, layers, ink) = Self::place_all(model, &mut placer)?;
+        let (output, layers, mtp, ink, q4) = Self::place_all(model, &mut placer)?;
         // what the arena holds more (a tensor that didn't fit the device after
         // all) is in its own memory
         placer.arena = None;
 
         Ok(CudaEngine {
-            output_norm: Buf::from_f32(&model.output_norm)?,
+            output_norm: if model.output_norm.is_empty() {
+                Buf::none()
+            } else {
+                Buf::from_f32(&model.output_norm)?
+            },
             inv_freq: Buf::from_f32(&model.inv_freq)?,
             output,
             layers,
+            mtp,
             ink,
+            q4,
             name: d.name(),
 
             // without the room, the matmuls read host memory as they go
@@ -944,27 +1000,42 @@ impl<'m> CudaEngine<'m> {
         })
     }
 
-    /// [`CudaEngine::place`], or the layers of `inkling2_loop`
+    /// [`CudaEngine::place`], or the layers of `inkling2_loop` / `qwen4exp`
     #[allow(clippy::type_complexity)]
     fn place_all(
         model: &Model<'_>,
         placer: &mut Placer,
-    ) -> Result<(GpuWeight, Vec<GpuLayer>, Option<inkling::GpuInkling>), Error> {
-        match &model.inkling {
-            Some(m) => {
-                let (output, ink) = inkling::place(model, m, placer)?;
-                Ok((output, Vec::new(), Some(ink)))
-            }
-            None => {
-                let (output, layers) = Self::place(model, placer)?;
-                Ok((output, layers, None))
-            }
+    ) -> Result<
+        (
+            GpuWeight,
+            Vec<GpuLayer>,
+            Option<GpuMtp>,
+            Option<inkling::GpuInkling>,
+            Option<qwen4exp::GpuQ4>,
+        ),
+        Error,
+    > {
+        if let Some(m) = &model.inkling {
+            let (output, ink) = inkling::place(model, m, placer)?;
+            return Ok((output, Vec::new(), None, Some(ink), None));
         }
+        if let Some(m) = &model.qwen4exp {
+            let (output, q4) = qwen4exp::place(model, m, placer)?;
+            return Ok((output, Vec::new(), None, None, Some(q4)));
+        }
+        let (output, layers, mtp) = Self::place(model, placer)?;
+        Ok((output, layers, mtp, None, None))
     }
 
     /// The model's weights through `placer`, in the order of their priority
     /// for device memory
-    fn place(model: &Model<'_>, placer: &mut Placer) -> Result<(GpuWeight, Vec<GpuLayer>), Error> {
+    fn place(
+        model: &Model<'_>,
+        placer: &mut Placer,
+    ) -> Result<(GpuWeight, Vec<GpuLayer>, Option<GpuMtp>), Error> {
+        let f32_buf = |v: &[f32], dry: bool| -> Result<Buf, Error> {
+            if dry { Ok(Buf::none()) } else { Buf::from_f32(v) }
+        };
         // the output head first: it is read for every token's logits
         let output = placer.weight(&model.output)?;
         // then the layers' attention and delta nets (small, read at every
@@ -973,12 +1044,12 @@ impl<'m> CudaEngine<'m> {
         let mixers = model
             .layers
             .iter()
-            .map(|l| placer.mixer(l))
+            .map(|l| placer.mixer(&l.mixer))
             .collect::<Result<Vec<_>, _>>()?;
         let ffns = model
             .layers
             .iter()
-            .map(|l| placer.ffn(l))
+            .map(|l| placer.ffn(&l.ffn))
             .collect::<Result<Vec<_>, _>>()?;
         let mut layers = model
             .layers
@@ -986,13 +1057,28 @@ impl<'m> CudaEngine<'m> {
             .zip(mixers.into_iter().zip(ffns))
             .map(|(l, (mixer, ffn))| {
                 Ok(GpuLayer {
-                    attn_norm: Buf::from_f32(&l.attn_norm)?,
-                    post_norm: Buf::from_f32(&l.post_norm)?,
+                    attn_norm: f32_buf(&l.attn_norm, placer.dry)?,
+                    post_norm: f32_buf(&l.post_norm, placer.dry)?,
                     mixer,
                     ffn,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let mut mtp = match &model.mtp {
+            Some(m) => Some(GpuMtp {
+                enorm: f32_buf(&m.enorm, placer.dry)?,
+                hnorm: f32_buf(&m.hnorm, placer.dry)?,
+                eh_proj: placer.weight(&m.eh_proj)?,
+                layer: GpuLayer {
+                    attn_norm: f32_buf(&m.layer.attn_norm, placer.dry)?,
+                    post_norm: f32_buf(&m.layer.post_norm, placer.dry)?,
+                    mixer: placer.mixer(&m.layer.mixer)?,
+                    ffn: placer.ffn(&m.layer.ffn)?,
+                },
+                head_norm: f32_buf(&m.head_norm, placer.dry)?,
+            }),
+            None => None,
+        };
         for (gl, l) in layers.iter_mut().zip(&model.layers) {
             if let (GpuFfn::Moe(gm), Ffn::Moe(m)) = (&mut gl.ffn, &l.ffn) {
                 gm.gate = placer.experts(&m.gate)?;
@@ -1000,8 +1086,15 @@ impl<'m> CudaEngine<'m> {
                 gm.down = placer.experts(&m.down)?;
             }
         }
+        if let (Some(gm), Some(m)) = (&mut mtp, &model.mtp)
+            && let (GpuFfn::Moe(gmo), Ffn::Moe(mo)) = (&mut gm.layer.ffn, &m.layer.ffn)
+        {
+            gmo.gate = placer.experts(&mo.gate)?;
+            gmo.up = placer.experts(&mo.up)?;
+            gmo.down = placer.experts(&mo.down)?;
+        }
 
-        Ok((output, layers))
+        Ok((output, layers, mtp))
     }
 
     fn cfg(&self) -> &Config {
@@ -1310,16 +1403,18 @@ impl<'m> CudaEngine<'m> {
         }
     }
 
-    /// rms norm of `rows` rows of `width`, times silu(gate) when gated, into
-    /// rows `ostride` apart; with `add`, after `x += add`
+    /// rms norm of `rows` rows of `width`, times silu(gate) (`gated == 1`) or
+    /// sigmoid(gate) (`gated == 2`), into rows `ostride` apart; with `add`,
+    /// after `x += add`
     #[allow(clippy::too_many_arguments)]
-    fn rms_norm(
+    fn rms_norm_gated(
         &self,
         x: DevPtr,
         add: Option<DevPtr>,
         w: &Buf,
         out: DevPtr,
         gate: Option<DevPtr>,
+        gated: i32,
         rows: usize,
         width: usize,
         ostride: usize,
@@ -1332,7 +1427,7 @@ impl<'m> CudaEngine<'m> {
             y: add.unwrap_or(x),
             n: width as i32,
             ostride: ostride as i32,
-            gated: gate.is_some() as i32,
+            gated,
             add: add.is_some() as i32,
             eps: self.cfg().eps,
             pad: 0,
@@ -1344,6 +1439,31 @@ impl<'m> CudaEngine<'m> {
             [threads, 1, 1],
             0,
             &args,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm(
+        &self,
+        x: DevPtr,
+        add: Option<DevPtr>,
+        w: &Buf,
+        out: DevPtr,
+        gate: Option<DevPtr>,
+        rows: usize,
+        width: usize,
+        ostride: usize,
+    ) {
+        self.rms_norm_gated(
+            x,
+            add,
+            w,
+            out,
+            gate,
+            gate.is_some() as i32,
+            rows,
+            width,
+            ostride,
         );
     }
 
@@ -1368,9 +1488,8 @@ impl Engine for CudaEngine<'_> {
         self.max_batch
     }
 
-    // no MTP drafts yet
     fn draft_size(&self) -> usize {
-        0
+        if self.q4.is_some() { 1 } else { 4 }
     }
 
     fn description(&self) -> String {
@@ -1442,8 +1561,29 @@ fn ffn_width(c: &Config) -> usize {
     c.moe.as_ref().map_or(0, |m| m.n_ff_shexp).max(dense)
 }
 
-/// Bytes of the buffers of [`Scratch`] but `moe`, in the order of its fields
-fn scratch_bytes(c: &Config, b: usize, logit_rows: usize) -> [usize; 18] {
+/// Floats per token of the hidden state fed into the MTP head: `hc * n_embd`
+/// for `qwen4exp`, else `n_embd`
+fn mtp_width(c: &Config) -> usize {
+    c.qwen4exp
+        .as_ref()
+        .map_or(c.n_embd, |q| q.hc_dim(c.n_embd))
+}
+
+/// Bytes of the buffers of [`MtpScratch`]: `emb`, `input`
+fn mtp_scratch_bytes(c: &Config, b: usize) -> [usize; 2] {
+    let hc = c.qwen4exp.as_ref().map_or(1, |q| q.hc);
+    [sz(4 * b * c.n_embd), sz(4 * b * hc * 2 * c.n_embd)]
+}
+
+/// Bytes of the buffers of [`MtpState`] but its kv caches and head: `last`,
+/// `chain`, `verified`
+fn mtp_bytes(c: &Config, slots: usize) -> [usize; 3] {
+    let w = mtp_width(c);
+    [sz(4 * w), sz(4 * w), sz(4 * slots * w)]
+}
+
+/// Bytes of the buffers of [`Scratch`] but `moe`, `mtp`, `ink`, `q4`
+fn scratch_bytes(c: &Config, b: usize, logit_rows: usize, mtp: bool) -> [usize; 18] {
     let (e, hd) = (c.n_embd, c.head_dim);
     let qd = c.n_head * hd;
     let kv_dim = c.kv_dim();
@@ -1455,15 +1595,23 @@ fn scratch_bytes(c: &Config, b: usize, logit_rows: usize) -> [usize; 18] {
     let hv = c.ssm_v_heads;
     // the int8 inputs of the matmuls: the normalized hidden states, and the
     // others (attention / delta net outputs, feed-forward activations, the
-    // pairs of a mixture of experts, the output head's input)
+    // pairs of a mixture of experts, the output head's input, hc mixers, eh_proj)
     let q0 = b * e;
     let pairs = c
         .moe
         .as_ref()
         .map_or(0, |m| b * m.n_expert_used * m.n_ff_exp);
+    let hc = c.qwen4exp.as_ref().map_or(1, |q| q.hc);
+    let q4_in = c
+        .qwen4exp
+        .as_ref()
+        .map_or(0, |q| b * q.hc_dim(e).max(q.hc_rank));
+    let mtp_in = if mtp { b * hc * 2 * e } else { 0 };
     let q1 = (b * qd.max(c.d_inner()).max(ffn))
         .max(pairs)
-        .max(logit_rows * e);
+        .max(logit_rows * e)
+        .max(q4_in)
+        .max(mtp_in);
     [
         b * e,
         b * e,
@@ -1524,6 +1672,18 @@ impl Shape<'_> {
         draft.min(max_batch.max(1) - 1)
     }
 
+    fn cuda_mtp(&self, draft: usize, max_batch: usize) -> bool {
+        self.has_mtp && self.cuda_draft(draft, max_batch) > 0
+    }
+
+    fn cuda_draft_head(&self) -> usize {
+        if self.cfg.n_vocab > DRAFT_CAP {
+            sz(DRAFT_CAP * device_row_bytes(self.head_ty, self.cfg.n_embd))
+        } else {
+            0
+        }
+    }
+
     /// Positions the caches of a sliding window layer hold, when fewer than
     /// the context: a pass writes its rows before its attention, so the
     /// window but a token's own position, and the pass's positions. A power
@@ -1543,13 +1703,18 @@ impl Shape<'_> {
 
     /// What the scratch of a session allocates, for passes of `b` tokens and
     /// `logit_rows` rows of logits
-    fn cuda_scratch(&self, b: usize, logit_rows: usize) -> usize {
+    fn cuda_scratch(&self, b: usize, logit_rows: usize, mtp: bool) -> usize {
         let c = self.cfg;
-        let mut bytes: usize = scratch_bytes(c, b, logit_rows).iter().sum();
+        let mut bytes: usize = scratch_bytes(c, b, logit_rows, mtp).iter().sum();
         if let Some(moe) = moe_bytes(c, b) {
             bytes += moe.iter().sum::<usize>();
         }
-        bytes + inkling::scratch_bytes(c, b).iter().sum::<usize>()
+        if mtp {
+            bytes += mtp_scratch_bytes(c, b).iter().sum::<usize>();
+        }
+        bytes += inkling::scratch_bytes(c, b).iter().sum::<usize>();
+        bytes += qwen4exp::scratch_bytes(c, b, mtp).iter().sum::<usize>();
+        bytes
     }
 
     /// What [`CudaEngine::new_session`](Engine::new_session) allocates
@@ -1564,24 +1729,36 @@ impl Shape<'_> {
             return self.inkling_cuda_session(ink, context, draft, max_batch);
         }
         let b = max_batch.max(1);
+        let mtp = self.cuda_mtp(draft, b);
         let slots = self.cuda_draft(draft, b) + 1;
-        let attention = self.attention_layers();
+        let attention = self.attention_layers() + mtp as usize;
         let (conv, s) = self.delta_net_state();
         let (window, ring) = (self.window_layers(), self.cuda_ring(context, b));
         let window_bytes = window * 2 * sz(self.cuda_window_bytes(context, b));
+        let (q4_kv, q4_recurrent, q4_scratch, q4_per_token) =
+            qwen4exp::seq_bytes(c, context, slots, b, mtp);
         SessionMemory {
             kv: attention * 2 * sz(kv_bytes(context, self.kv_dim()))
-                + if ring.is_none() { window_bytes } else { 0 },
+                + if ring.is_none() { window_bytes } else { 0 }
+                + q4_kv,
             recurrent: self.delta_net_layers() * (sz(slots * 4 * conv) + sz(slots * 4 * s))
-                + if ring.is_some() { window_bytes } else { 0 },
-            draft_head: 0,
-            scratch: self.cuda_scratch(b, slots),
+                + if ring.is_some() { window_bytes } else { 0 }
+                + q4_recurrent,
+            draft_head: if mtp { self.cuda_draft_head() } else { 0 },
+            scratch: self.cuda_scratch(b, slots, mtp)
+                + if mtp {
+                    mtp_bytes(c, slots).iter().sum::<usize>()
+                } else {
+                    0
+                }
+                + q4_scratch,
             // the logits of a verify pass and the embeddings of a pass, on the host
-            transient: 4 * slots * c.n_vocab + 4 * b * c.n_embd,
+            transient: 4 * slots * c.n_vocab + 4 * b * mtp_width(c),
             kv_per_token: (attention + if ring.is_none() { window } else { 0 })
                 * 2
                 * 2
-                * self.kv_dim(),
+                * self.kv_dim()
+                + q4_per_token,
         }
     }
 }
@@ -1612,8 +1789,25 @@ struct Scratch {
     /// int8 inputs: of the normalized hidden states `h`, of the others
     q8: [Q8Buf; 2],
     moe: Option<MoeScratch>,
+    mtp: Option<MtpScratch>,
     /// `inkling2_loop`'s own buffers
     ink: Option<inkling::InkScratch>,
+    /// `qwen4exp`'s own buffers
+    q4: Option<qwen4exp::Q4Scratch>,
+}
+
+struct MtpScratch {
+    emb: Buf,
+    input: Buf,
+}
+
+struct MtpState {
+    kv: LayerState,
+    rows: usize,
+    last: Buf,
+    chain: Buf,
+    verified: Buf,
+    head: Option<(DraftVocab, Arc<Buf>)>,
 }
 
 /// Int8 activations, see `quantize_q8`
@@ -1666,7 +1860,7 @@ struct MoeScratch {
 }
 
 impl Scratch {
-    fn new(c: &Config, b: usize, logit_rows: usize) -> Result<Self, Error> {
+    fn new(c: &Config, b: usize, logit_rows: usize, mtp: bool) -> Result<Self, Error> {
         let [
             x,
             h,
@@ -1686,7 +1880,7 @@ impl Scratch {
             ds0,
             q1,
             ds1,
-        ] = scratch_bytes(c, b, logit_rows).map(Buf::zeroed);
+        ] = scratch_bytes(c, b, logit_rows, mtp).map(Buf::zeroed);
         let moe = match moe_bytes(c, b) {
             Some(sizes) => {
                 let [
@@ -1718,6 +1912,15 @@ impl Scratch {
             }
             None => None,
         };
+        let mtp_s = if mtp {
+            let [emb, input] = mtp_scratch_bytes(c, b);
+            Some(MtpScratch {
+                emb: Buf::zeroed(emb)?,
+                input: Buf::zeroed(input)?,
+            })
+        } else {
+            None
+        };
         Ok(Scratch {
             batch: b,
             logit_rows,
@@ -1737,7 +1940,9 @@ impl Scratch {
             logits: logits?,
             q8: [Q8Buf { q: q0?, ds: ds0? }, Q8Buf { q: q1?, ds: ds1? }],
             moe,
+            mtp: mtp_s,
             ink: inkling::InkScratch::new(c, b)?,
+            q4: qwen4exp::Q4Scratch::new(c, b, mtp)?,
         })
     }
 }
@@ -1750,8 +1955,17 @@ enum LayerState {
     DeltaNet { conv: Buf, s: Buf },
 }
 
+struct MtpSnapshot {
+    k: Vec<u8>,
+    v: Vec<u8>,
+    rows: usize,
+    last: Vec<u8>,
+}
+
 struct CudaSnapshot {
     layers: Vec<LayerSnapshot>,
+    mtp: Option<MtpSnapshot>,
+    q4: Option<qwen4exp::Q4Snapshot>,
 }
 
 enum LayerSnapshot {
@@ -1772,8 +1986,11 @@ fn window_rows(c: &Config, i: usize, n_past: usize) -> usize {
 struct CudaSession<'e> {
     e: &'e CudaEngine<'e>,
     layers: Vec<LayerState>,
+    mtp: Option<MtpState>,
     /// the slots of `inkling2_loop` (then `layers` is empty)
     ink: Vec<inkling::InkSlot>,
+    /// the state of `qwen4exp` beyond its layers'
+    q4: Option<Box<qwen4exp::Q4Seq>>,
     s: Scratch,
     /// copies of the delta net states (one more than the draft length), and
     /// the current one
@@ -1788,12 +2005,15 @@ struct CudaSession<'e> {
     /// the device's [`PassParams`], and their copy, the embeddings and the
     /// logits of a graph pass in pinned host memory
     params: Buf,
+    mtp_params: Buf,
     pinned_params: HostBuf,
+    pinned_mtp_params: HostBuf,
     pinned_x: HostBuf,
+    pinned_mtp_emb: HostBuf,
     pinned_logits: HostBuf,
     /// the graphs of the passes of up to [`GRAPH_TOKENS`] tokens, by (tokens,
-    /// logit rows, verify)
-    graphs: Vec<((usize, usize, bool), Graph)>,
+    /// logit rows, verify, mtp_mode)
+    graphs: Vec<((usize, usize, bool, usize), Graph)>,
     use_graphs: bool,
 }
 
@@ -1803,6 +2023,7 @@ impl<'e> CudaSession<'e> {
         let shape = e.model.shape();
         let b = e.max_batch;
         let memory = shape.cuda_session(context, draft, b);
+        let has_mtp = shape.cuda_mtp(draft, b);
         let slots = shape.cuda_draft(draft, b) + 1;
         let (conv, s) = shape.delta_net_state();
         let ring = shape.cuda_ring(context, b);
@@ -1834,7 +2055,55 @@ impl<'e> CudaSession<'e> {
                 }
             });
         }
-        let s = Scratch::new(c, b, slots)?;
+        let mtp = if has_mtp {
+            let [last, chain, verified] = mtp_bytes(c, slots);
+            let head = match DraftVocab::new(c.n_vocab) {
+                Some(vocab) => {
+                    let out = &e.model.output;
+                    let raw_rb = out.data.len() / out.rows;
+                    let dev_rb = device_row_bytes(out.ty, out.cols);
+                    let buf = Arc::new(Buf::zeroed(DRAFT_CAP * dev_rb)?);
+                    let n = vocab.len();
+                    let mut raw = vec![0u8; n * raw_rb];
+                    copy_head_rows(out, vocab.tokens(0..n), &mut raw);
+                    let packed = repack(out.ty, out.cols, &raw);
+                    buf.write(0, packed.as_deref().unwrap_or(&raw));
+                    Some((vocab, buf))
+                }
+                None => None,
+            };
+            Some(MtpState {
+                kv: LayerState::Attention {
+                    k: Buf::zeroed(kv)?,
+                    v: Buf::zeroed(kv)?,
+                    ring: None,
+                },
+                rows: 0,
+                last: Buf::zeroed(last)?,
+                chain: Buf::zeroed(chain)?,
+                verified: Buf::zeroed(verified)?,
+                head,
+            })
+        } else {
+            None
+        };
+        let q4 = match &e.q4 {
+            Some(_) => Some(Box::new(qwen4exp::Q4Seq::new(
+                c, context, slots, b, has_mtp,
+            )?)),
+            None => None,
+        };
+        let s = Scratch::new(c, b, slots, has_mtp)?;
+        let mtp_dev_bytes = mtp.as_ref().map_or(0, |m| {
+            let kv_b = match &m.kv {
+                LayerState::Attention { k, v, .. } => k.bytes + v.bytes,
+                LayerState::DeltaNet { conv, s } => conv.bytes + s.bytes,
+            };
+            kv_b + m.last.bytes
+                + m.chain.bytes
+                + m.verified.bytes
+                + m.head.as_ref().map_or(0, |(_, b)| b.bytes)
+        });
         debug_assert_eq!(
             memory.allocated(),
             layers
@@ -1845,12 +2114,17 @@ impl<'e> CudaSession<'e> {
                 })
                 .sum::<usize>()
                 + ink.iter().map(inkling::InkSlot::bytes).sum::<usize>()
-                + shape.cuda_scratch(b, slots)
+                + mtp_dev_bytes
+                + q4.as_ref().map_or(0, |q| q.device_bytes())
+                + shape.cuda_scratch(b, slots, has_mtp)
         );
+        let gb = GRAPH_TOKENS.min(b);
         Ok(CudaSession {
             e,
             layers,
+            mtp,
             ink,
+            q4,
             s,
             slots,
             slot: 0,
@@ -1860,12 +2134,31 @@ impl<'e> CudaSession<'e> {
             memory,
             stream: Stream::new()?,
             params: Buf::zeroed(size_of::<PassParams>())?,
+            mtp_params: Buf::zeroed(size_of::<PassParams>())?,
             pinned_params: HostBuf::new(size_of::<PassParams>())?,
-            pinned_x: HostBuf::new(4 * GRAPH_TOKENS.min(b) * c.n_embd)?,
+            pinned_mtp_params: HostBuf::new(size_of::<PassParams>())?,
+            pinned_x: HostBuf::new(4 * gb * c.n_embd)?,
+            pinned_mtp_emb: HostBuf::new(4 * gb * c.n_embd)?,
             pinned_logits: HostBuf::new(4 * slots * c.n_vocab)?,
             graphs: Vec::new(),
             use_graphs: std::env::var_os("BIV_CUDA_GRAPHS").is_none_or(|v| v != "0"),
         })
+    }
+
+    pub(super) fn observe_draft_head(&mut self, tokens: &[TokenId], pass: Pass) {
+        if let Some((vocab, buf)) = self.mtp.as_mut().and_then(|m| m.head.as_mut()) {
+            let counted = if pass == Pass::Verify { 1 } else { tokens.len() };
+            let added = vocab.observe(tokens, counted);
+            if !added.is_empty() {
+                let out = &self.e.model.output;
+                let raw_rb = out.data.len() / out.rows;
+                let dev_rb = device_row_bytes(out.ty, out.cols);
+                let mut raw = vec![0u8; added.len() * raw_rb];
+                copy_head_rows(out, vocab.tokens(added.clone()), &mut raw);
+                let packed = repack(out.ty, out.cols, &raw);
+                buf.write(added.start * dev_rb, packed.as_deref().unwrap_or(&raw));
+            }
+        }
     }
 
     /// `tokens` in passes of the batch size, the last one `pass`
@@ -1885,6 +2178,9 @@ impl<'e> CudaSession<'e> {
 
     /// One pass of up to the batch size tokens
     fn pass(&mut self, tokens: &[TokenId], pass: Pass) -> Vec<Vec<f32>> {
+        if self.e.q4.is_some() {
+            return self.q4_pass(tokens, pass);
+        }
         let e = self.e;
         let c = e.cfg();
         let emb = c.n_embd;
@@ -1905,30 +2201,54 @@ impl<'e> CudaSession<'e> {
         assert!(n <= s.batch, "a pass of {n} tokens, {} at most", s.batch);
         e.d.bind();
 
+        self.observe_draft_head(tokens, pass);
+
         let rows = match pass {
             Pass::Prefill => 0,
             Pass::Forward => 1,
             Pass::Verify => n,
         };
-        assert!(rows <= s.logit_rows);
+        assert!(rows <= self.s.logit_rows);
         let save = pass == Pass::Verify;
+        let pos0 = self.n_past;
+        let mtp_rows = self
+            .mtp
+            .as_ref()
+            .map(|m| (m.rows, pos0 + n - 1))
+            .filter(|(first, end)| first < end);
+        let (mtp_mode, mtp_first) = match mtp_rows {
+            None => (0usize, pos0),
+            Some((first, _)) if first < pos0 => (1usize, first),
+            Some((first, _)) => (2usize, first),
+        };
         let params = PassParams {
-            pos0: self.n_past as i32,
+            pos0: pos0 as i32,
             slot: self.slot as i32,
             pad: [0; 2],
         };
-        let params_bytes = unsafe {
+        let mtp_params = PassParams {
+            pos0: mtp_first as i32,
+            slot: 0,
+            pad: [0; 2],
+        };
+        let as_bytes = |p: &PassParams| unsafe {
             core::slice::from_raw_parts(
-                (&params as *const PassParams).cast::<u8>(),
+                (p as *const PassParams).cast::<u8>(),
                 size_of::<PassParams>(),
             )
         };
+        let params_bytes = as_bytes(&params);
+        let mtp_params_bytes = as_bytes(&mtp_params);
         // the embedding lookup happens on the CPU
-        let embed = |x: &mut [f32]| {
+        let embed = |x: &mut [f32], mtp_dst: Option<&mut [f32]>| {
             for (t, &tok) in tokens.iter().enumerate() {
                 e.model
                     .tok_embd
                     .dequantize_row(tok as usize, &mut x[t * emb..(t + 1) * emb]);
+            }
+            if let (Some(dst), Some((first, _))) = (mtp_dst, mtp_rows) {
+                let start = first + 1 - pos0;
+                dst.copy_from_slice(&x[start * emb..n * emb]);
             }
         };
         // a stage's copies and reads are this pass's until its end
@@ -1945,23 +2265,57 @@ impl<'e> CudaSession<'e> {
         };
         let logits = if self.use_graphs && n <= GRAPH_TOKENS {
             forget();
-            let key = (n, rows, save);
+            let key = (n, rows, save, mtp_mode);
             let x = &mut driver::f32_slice_mut(self.pinned_x.bytes_mut())[..n * emb];
-            embed(x);
+            let mtp_buf = if mtp_mode != 0 {
+                let m_rows = if mtp_mode == 1 { n } else { n - 1 };
+                Some(&mut driver::f32_slice_mut(self.pinned_mtp_emb.bytes_mut())[..m_rows * emb])
+            } else {
+                None
+            };
+            embed(x, mtp_buf);
             self.pinned_params.bytes_mut()[..params_bytes.len()].copy_from_slice(params_bytes);
+            self.pinned_mtp_params.bytes_mut()[..mtp_params_bytes.len()]
+                .copy_from_slice(mtp_params_bytes);
             let i = match self.graphs.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
                 None => {
                     let (s, slots) = (&self.s, self.slots);
-                    let (px, pp, pl) = (&self.pinned_x, &self.pinned_params, &self.pinned_logits);
+                    let (px, pp, pmp, pl) = (
+                        &self.pinned_x,
+                        &self.pinned_params,
+                        &self.pinned_mtp_params,
+                        &self.pinned_logits,
+                    );
                     let params = self.params.ptr;
+                    let mtp_p = self.mtp_params.ptr;
                     let g = self
                         .stream
                         .capture(|| {
                             px.upload(0, 4 * n * emb, s.x.ptr);
+                            if let (Some(ms), Some(_)) = (&s.mtp, mtp_rows) {
+                                let m_rows = if mtp_mode == 1 { n } else { n - 1 };
+                                self.pinned_mtp_emb
+                                    .upload(0, 4 * m_rows * emb, ms.emb.ptr);
+                            }
                             pp.upload(0, size_of::<PassParams>(), params);
-                            e.encode_pass(s, &self.layers, &self.ink, n, rows, params, slots, save);
-                            pl.download(0, 4 * rows * c.n_vocab, s.logits.ptr);
+                            pmp.upload(0, size_of::<PassParams>(), mtp_p);
+                            e.encode_pass(
+                                s,
+                                &self.layers,
+                                &self.ink,
+                                self.mtp.as_ref(),
+                                n,
+                                rows,
+                                params,
+                                mtp_p,
+                                slots,
+                                save,
+                                mtp_mode,
+                            );
+                            if rows > 0 {
+                                pl.download(0, 4 * rows * c.n_vocab, s.logits.ptr);
+                            }
                         })
                         .unwrap_or_else(|err| panic!("{err}"));
                     self.graphs.push((key, g));
@@ -1970,37 +2324,60 @@ impl<'e> CudaSession<'e> {
             };
             forget();
             self.stream.launch_and_wait(&self.graphs[i].1);
-            let all = &driver::f32_slice(self.pinned_logits.bytes())[..rows * c.n_vocab];
-            all.chunks_exact(c.n_vocab).map(<[f32]>::to_vec).collect()
+            if rows > 0 {
+                let all = &driver::f32_slice(self.pinned_logits.bytes())[..rows * c.n_vocab];
+                all.chunks_exact(c.n_vocab).map(<[f32]>::to_vec).collect()
+            } else {
+                Vec::new()
+            }
         } else {
             let mut x = vec![0f32; n * emb];
-            embed(&mut x);
-            s.x.write(0, f32_bytes(&x));
+            let mut mtp_host = if mtp_mode != 0 {
+                let m_rows = if mtp_mode == 1 { n } else { n - 1 };
+                Some(vec![0f32; m_rows * emb])
+            } else {
+                None
+            };
+            embed(&mut x, mtp_host.as_deref_mut());
+            self.s.x.write(0, f32_bytes(&x));
+            if let (Some(ms), Some(mh)) = (&self.s.mtp, &mtp_host) {
+                ms.emb.write(0, f32_bytes(mh));
+            }
             self.params.write(0, params_bytes);
+            self.mtp_params.write(0, mtp_params_bytes);
             let params = self.params.ptr;
+            let mtp_p = self.mtp_params.ptr;
             self.stream.run(|| {
                 e.encode_pass(
-                    s,
+                    &self.s,
                     &self.layers,
                     &self.ink,
+                    self.mtp.as_ref(),
                     n,
                     rows,
                     params,
+                    mtp_p,
                     self.slots,
                     save,
+                    mtp_mode,
                 )
             });
             e.d.sync();
             if rows > 0 {
-                let all = s.logits.read_f32(0, rows * c.n_vocab);
+                let all = self.s.logits.read_f32(0, rows * c.n_vocab);
                 all.chunks_exact(c.n_vocab).map(<[f32]>::to_vec).collect()
             } else {
                 Vec::new()
             }
         };
 
+        if let Some(m) = &mut self.mtp
+            && let Some((_, end)) = mtp_rows
+        {
+            m.rows = end;
+        }
         if pass == Pass::Verify {
-            self.verify_from = Some(self.n_past);
+            self.verify_from = Some(pos0);
         }
         self.n_past += n;
         logits
@@ -2060,7 +2437,31 @@ impl<'e> CudaSession<'e> {
                 },
             });
         }
-        Ok(Snapshot::new(self.n_past, bytes, CudaSnapshot { layers }))
+        let mtp = match &self.mtp {
+            Some(MtpState {
+                kv: LayerState::Attention { k, v, .. },
+                rows,
+                last,
+                ..
+            }) => Some(MtpSnapshot {
+                k: copy(k, 0, rows * kv_row)?,
+                v: copy(v, 0, rows * kv_row)?,
+                rows: *rows,
+                last: copy(last, 0, 4 * mtp_width(c))?,
+            }),
+            Some(_) => unreachable!("the MTP head has an attention layer"),
+            None => None,
+        };
+        let mtp_rows = self.mtp.as_ref().map(|m| m.rows);
+        let q4 = match &self.q4 {
+            Some(q4) => Some(q4.snapshot(c, self.n_past, self.slot, mtp_rows, &mut bytes)?),
+            None => None,
+        };
+        Ok(Snapshot::new(
+            self.n_past,
+            bytes,
+            CudaSnapshot { layers, mtp, q4 },
+        ))
     }
 
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
@@ -2091,9 +2492,28 @@ impl<'e> CudaSession<'e> {
                         conv.len() == conv_slot && s.len() == s_slot
                     }
                     _ => false,
-                });
+                })
+            && match (&self.mtp, &snap.mtp) {
+                (Some(_), Some(m)) => {
+                    m.k.len() == m.rows * kv_row && m.last.len() == 4 * mtp_width(c)
+                }
+                (Some(_), None) => {
+                    return Err(Error::Snapshot("no MTP history, for a drafting session"));
+                }
+                (None, _) => true,
+            };
+        let mtp_rows = snap.mtp.as_ref().map(|m| m.rows);
+        let fits = fits
+            && match (&self.q4, &snap.q4) {
+                (Some(q4), Some(sq)) => q4.fits(c, sq, n_past, mtp_rows),
+                (None, None) => true,
+                _ => false,
+            };
         if !fits {
             return Err(Error::Snapshot("taken from another model"));
+        }
+        if let (Some(q4), Some(sq)) = (&mut self.q4, &snap.q4) {
+            q4.restore(sq);
         }
         // the states go to slot 0
         for (ls, s) in self.layers.iter().zip(&snap.layers) {
@@ -2123,6 +2543,15 @@ impl<'e> CudaSession<'e> {
                 _ => unreachable!("checked above"),
             }
         }
+        if let (Some(m), Some(sm)) = (&mut self.mtp, &snap.mtp) {
+            let LayerState::Attention { k, v, .. } = &m.kv else {
+                unreachable!("the MTP head has an attention layer")
+            };
+            k.write(0, &sm.k);
+            v.write(0, &sm.v);
+            m.last.write(0, &sm.last);
+            m.rows = sm.rows;
+        }
         self.slot = 0;
         self.n_past = n_past;
         self.verify_from = None;
@@ -2146,11 +2575,14 @@ impl CudaEngine<'_> {
         s: &Scratch,
         layers: &[LayerState],
         ink: &[inkling::InkSlot],
+        mtp: Option<&MtpState>,
         n: usize,
         rows: usize,
         params: DevPtr,
+        mtp_params: DevPtr,
         slots: usize,
         save: bool,
+        mtp_mode: usize,
     ) {
         if let Some(m) = &self.ink {
             return self.ink_pass(m, s, ink, n, rows, params, slots, save);
@@ -2164,7 +2596,43 @@ impl CudaEngine<'_> {
             let next = self.layers.get(i + 1).map(|l| &l.attn_norm);
             self.encode_layer(s, layer, next, ls, n, params, slots, save);
         }
-        if rows > 0 {
+        let all_feat = mtp.is_some();
+        if all_feat {
+            self.rms_norm(s.x.ptr, None, &self.output_norm, s.feat.ptr, None, n, emb, emb);
+            if rows > 0 {
+                let from = n - rows;
+                let feat = Act::new(s.feat.f32_at(from * emb), rows, emb, &s.q8[1]);
+                self.matmul(&self.output, &feat, s.logits.ptr);
+            }
+            if let (Some(gm), Some(m), Some(ms)) = (&self.mtp, mtp, &s.mtp) {
+                if mtp_mode != 0 {
+                    let (m_rows, prev) = match mtp_mode {
+                        1 => (n, Some(m.last.ptr)),
+                        2 => (n - 1, None),
+                        _ => unreachable!(),
+                    };
+                    self.encode_mtp_input(gm, ms, ms.emb.ptr, m_rows, prev, s.feat.ptr);
+                    let inp = Act::new(ms.input.ptr, m_rows, 2 * emb, &s.q8[1]);
+                    self.matmul(&gm.eh_proj, &inp, s.x.ptr);
+                    self.rms_norm(
+                        s.x.ptr,
+                        None,
+                        &gm.layer.attn_norm,
+                        s.h.ptr,
+                        None,
+                        m_rows,
+                        emb,
+                        emb,
+                    );
+                    self.encode_layer(s, &gm.layer, None, &m.kv, m_rows, mtp_params, slots, false);
+                }
+                self.d
+                    .copy_dtod(m.last.ptr, s.feat.f32_at((n - 1) * emb), 4 * emb);
+                if save {
+                    self.d.copy_dtod(m.verified.ptr, s.feat.ptr, 4 * n * emb);
+                }
+            }
+        } else if rows > 0 {
             let from = n - rows;
             self.rms_norm(
                 s.x.f32_at(from * emb),
@@ -2182,27 +2650,47 @@ impl CudaEngine<'_> {
         self.stage_end();
     }
 
-    /// One decoder layer over the `n` rows of the residual stream in `s.x`,
-    /// normalized in `s.h`, at positions `pos0..` of `ls`; then `s.h` the
-    /// stream normalized by `next`, the next layer's norm
     #[allow(clippy::too_many_arguments)]
-    fn encode_layer(
+    fn encode_mtp_input(
+        &self,
+        gm: &GpuMtp,
+        ms: &MtpScratch,
+        embs: DevPtr,
+        rows: usize,
+        prev: Option<DevPtr>,
+        rest: DevPtr,
+    ) {
+        let emb = self.cfg().n_embd;
+        let input = ms.input.ptr;
+        self.rms_norm(embs, None, &gm.enorm, input, None, rows, emb, 2 * emb);
+        let mut right = ms.input.f32_at(emb);
+        let mut rem = rows;
+        if let Some(prev) = prev {
+            self.rms_norm(prev, None, &gm.hnorm, right, None, 1, emb, 2 * emb);
+            right += (4 * 2 * emb) as u64;
+            rem -= 1;
+        }
+        if rem > 0 {
+            self.rms_norm(rest, None, &gm.hnorm, right, None, rem, emb, 2 * emb);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mixer(
         &self,
         s: &Scratch,
-        layer: &GpuLayer,
-        next: Option<&Buf>,
+        mixer: &GpuMixer,
         ls: &LayerState,
+        hx: &Act<'_>,
         n: usize,
         params: DevPtr,
         slots: usize,
         save: bool,
     ) {
         let c = self.cfg();
-        let (emb, hd) = (c.n_embd, c.head_dim);
-        let (x, h, y) = (s.x.ptr, s.h.ptr, s.y.ptr);
-
-        let hx = Act::new(h, n, emb, &s.q8[0]);
-        match &layer.mixer {
+        let hd = c.head_dim;
+        let y = s.y.ptr;
+        match mixer {
             GpuMixer::DeltaNet {
                 wqkv,
                 wgate,
@@ -2213,6 +2701,7 @@ impl CudaEngine<'_> {
                 dt_bias,
                 a,
                 norm,
+                gate_sigmoid,
             } => {
                 let LayerState::DeltaNet { conv, s: st } = ls else {
                     unreachable!("layer / state kind mismatch")
@@ -2226,7 +2715,7 @@ impl CudaEngine<'_> {
                         (wbeta, s.beta.ptr),
                         (walpha, s.alpha.ptr),
                     ],
-                    &hx,
+                    hx,
                 );
 
                 let (slots, save) = (slots as i32, save as i32);
@@ -2280,8 +2769,18 @@ impl CudaEngine<'_> {
                     0,
                     &args,
                 );
-                // norm(o) * silu(z), per head, in place
-                self.rms_norm(s.o.ptr, None, norm, s.o.ptr, Some(s.a2.ptr), n * hv, sd, sd);
+                // norm(o) * silu/sigmoid(z), per head, in place
+                self.rms_norm_gated(
+                    s.o.ptr,
+                    None,
+                    norm,
+                    s.o.ptr,
+                    Some(s.a2.ptr),
+                    if *gate_sigmoid { 2 } else { 1 },
+                    n * hv,
+                    sd,
+                    sd,
+                );
                 let o = Act::new(s.o.ptr, n, wout.cols, &s.q8[1]);
                 self.matmul(wout, &o, y);
             }
@@ -2299,7 +2798,7 @@ impl CudaEngine<'_> {
                 let LayerState::Attention { k: kc, v: vc, ring } = ls else {
                     unreachable!("layer / state kind mismatch")
                 };
-                self.matmuls(&[(wq, s.a1.ptr), (wk, s.k.ptr), (wv, s.v.ptr)], &hx);
+                self.matmuls(&[(wq, s.a1.ptr), (wk, s.k.ptr), (wv, s.v.ptr)], hx);
                 let args = AttnArgs {
                     qg: s.a1.ptr,
                     k: s.k.ptr,
@@ -2352,6 +2851,27 @@ impl CudaEngine<'_> {
                 self.matmul(wo, &o, y);
             }
         }
+    }
+
+    /// One decoder layer over the `n` rows of the residual stream in `s.x`,
+    /// normalized in `s.h`, at positions `pos0..` of `ls`; then `s.h` the
+    /// stream normalized by `next`, the next layer's norm
+    #[allow(clippy::too_many_arguments)]
+    fn encode_layer(
+        &self,
+        s: &Scratch,
+        layer: &GpuLayer,
+        next: Option<&Buf>,
+        ls: &LayerState,
+        n: usize,
+        params: DevPtr,
+        slots: usize,
+        save: bool,
+    ) {
+        let emb = self.cfg().n_embd;
+        let (x, h, y) = (s.x.ptr, s.h.ptr, s.y.ptr);
+        let hx = Act::new(h, n, emb, &s.q8[0]);
+        self.encode_mixer(s, &layer.mixer, ls, &hx, n, params, slots, save);
         self.rms_norm(x, Some(y), &layer.post_norm, h, None, n, emb, emb);
         let hx = Act::new(h, n, emb, &s.q8[0]);
         match &layer.ffn {
@@ -2391,6 +2911,12 @@ impl CudaEngine<'_> {
     /// The mixture of experts of the normalized tokens `h`, added to the
     /// residual stream `x`
     fn moe(&self, s: &Scratch, m: &GpuMoe, h: &Act<'_>) {
+        self.moe_into(s, m, h, s.x.ptr, false);
+    }
+
+    /// The mixture of experts of the normalized tokens `h`, added to (`write ==
+    /// false`) or written to (`write == true`) `dst`
+    fn moe_into(&self, s: &Scratch, m: &GpuMoe, h: &Act<'_>, dst: DevPtr, write: bool) {
         let n = h.n;
         let c = self.cfg();
         let mc = c.moe.as_ref().expect("a moe config");
@@ -2419,7 +2945,7 @@ impl CudaEngine<'_> {
             None => 0,
         };
         let args = CombineArgs {
-            x: s.x.ptr,
+            x: dst,
             out: ms.out.ptr,
             weights: ms.weights.ptr,
             shared: ms.shared.ptr,
@@ -2427,7 +2953,7 @@ impl CudaEngine<'_> {
             n_embd: emb as i32,
             k: k as i32,
             mode,
-            pad: 0,
+            write: write as i32,
         };
         self.d.launch(
             self.k.moe_combine,
@@ -2503,11 +3029,120 @@ impl Session for CudaSession<'_> {
 
     fn draft(
         &mut self,
-        _next: TokenId,
-        _n: usize,
-        _pick: &mut dyn FnMut(&DraftLogits<'_>) -> TokenId,
+        next: TokenId,
+        n: usize,
+        pick: &mut dyn FnMut(&DraftLogits<'_>) -> TokenId,
     ) -> Vec<TokenId> {
-        Vec::new()
+        if self.e.q4.is_some() {
+            return self.q4_draft(next, n, pick);
+        }
+        let e = self.e;
+        let (Some(gm), Some(m), Some(ms)) = (&e.mtp, &self.mtp, &self.s.mtp) else {
+            return Vec::new();
+        };
+        e.d.bind();
+        let c = e.cfg();
+        let emb = c.n_embd;
+        assert_eq!(
+            m.rows + 1,
+            self.n_past,
+            "draft must follow a forward pass or keep"
+        );
+        let base = m.rows;
+        let max_d = self.slots.saturating_sub(1);
+        let count = n.min(max_d).min(self.context - base);
+        let mut drafts = Vec::with_capacity(count);
+        let mut tok = next;
+        let mut emb_row = vec![0f32; emb];
+        let _stage = e
+            .stage
+            .as_ref()
+            .map(|st| st.lock.lock().unwrap_or_else(|p| p.into_inner()));
+        for i in 0..count {
+            e.model.tok_embd.dequantize_row(tok as usize, &mut emb_row);
+            ms.emb.write(0, f32_bytes(&emb_row));
+            let p = PassParams {
+                pos0: (base + i) as i32,
+                slot: 0,
+                pad: [0; 2],
+            };
+            let p_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&p as *const PassParams).cast::<u8>(),
+                    size_of::<PassParams>(),
+                )
+            };
+            self.mtp_params.write(0, p_bytes);
+            let mp_ptr = self.mtp_params.ptr;
+            let hidden = if i == 0 { m.last.ptr } else { m.chain.ptr };
+            let head_weight = match &m.head {
+                Some((vocab, buf)) if !vocab.full() => Some(GpuWeight {
+                    rows: vocab.len(),
+                    buf: buf.clone(),
+                    ..e.output.clone()
+                }),
+                _ => None,
+            };
+            let out_rows = head_weight.as_ref().map_or(c.n_vocab, |w| w.rows);
+            self.stream.run(|| {
+                e.encode_mtp_input(gm, ms, ms.emb.ptr, 1, None, hidden);
+                let inp = Act::new(ms.input.ptr, 1, 2 * emb, &self.s.q8[1]);
+                e.matmul(&gm.eh_proj, &inp, self.s.x.ptr);
+                e.rms_norm(
+                    self.s.x.ptr,
+                    None,
+                    &gm.layer.attn_norm,
+                    self.s.h.ptr,
+                    None,
+                    1,
+                    emb,
+                    emb,
+                );
+                e.encode_layer(
+                    &self.s,
+                    &gm.layer,
+                    None,
+                    &m.kv,
+                    1,
+                    mp_ptr,
+                    self.slots,
+                    false,
+                );
+                e.rms_norm(
+                    self.s.x.ptr,
+                    None,
+                    &gm.head_norm,
+                    m.chain.ptr,
+                    None,
+                    1,
+                    emb,
+                    emb,
+                );
+                let ch = Act::new(m.chain.ptr, 1, emb, &self.s.q8[1]);
+                e.matmul(
+                    head_weight.as_ref().unwrap_or(&e.output),
+                    &ch,
+                    self.s.logits.ptr,
+                );
+            });
+            e.d.sync();
+            let logits = self.s.logits.read_f32(0, out_rows);
+            tok = match &m.head {
+                Some((vocab, _)) if !vocab.full() => pick(&DraftLogits {
+                    logits: &logits,
+                    tokens: Some(vocab.tokens(0..vocab.len())),
+                }),
+                _ => pick(&DraftLogits {
+                    logits: &logits,
+                    tokens: None,
+                }),
+            };
+            drafts.push(tok);
+        }
+        if let Some(m) = &mut self.mtp {
+            m.rows = base + 1;
+        }
+        drafts
     }
 
     fn verify(&mut self, tokens: &[TokenId]) -> Vec<Vec<f32>> {
@@ -2525,6 +3160,17 @@ impl Session for CudaSession<'_> {
         self.slot = (self.slot + n) % self.slots;
         // attention caches are overwritten from the new position
         self.n_past = pos0 + n;
+        if let Some(m) = &mut self.mtp {
+            let w = mtp_width(self.e.cfg());
+            m.rows = m.rows.min(self.n_past - 1);
+            self.e.d.bind();
+            self.stream.run(|| {
+                self.e
+                    .d
+                    .copy_dtod(m.last.ptr, m.verified.f32_at((n - 1) * w), 4 * w)
+            });
+            self.e.d.sync();
+        }
     }
 
     fn n_past(&self) -> usize {

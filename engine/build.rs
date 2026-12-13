@@ -24,7 +24,7 @@ fn cuda() -> Result<(), Box<dyn std::error::Error>> {
         .compute_cap_arch(&arch.to_string())
         .source_files(["src/cuda/kernels.cu"])
         // included by kernels.cu
-        .watch(["src/cuda/inkling.cu"])
+        .watch(["src/cuda/inkling.cu", "src/cuda/qwen4exp.cu"])
         .arg("-O3")
         .arg("-std=c++17")
         .arg("-lineinfo")

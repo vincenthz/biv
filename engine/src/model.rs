@@ -842,13 +842,14 @@ impl<'a> Model<'a> {
 
     /// Whether the model can draft tokens for speculative decoding
     pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.qwen4exp.as_ref().is_some_and(|q| q.mtp.is_some())
     }
 
     pub(crate) fn shape(&self) -> Shape<'_> {
         Shape {
             cfg: &self.cfg,
             has_mtp: self.has_mtp(),
+            head_ty: self.output.ty,
             head_row_bytes: self.output.data.len() / self.output.rows,
         }
     }
@@ -893,25 +894,11 @@ impl<'a> Model<'a> {
             });
         }
         let mtp = if draft > 0 && self.has_mtp() {
-            let head = match DraftVocab::new(c.n_vocab) {
-                Some(vocab) => {
-                    let rb = self.output.data.len() / self.output.rows;
-                    let mut rows = Vec::new();
-                    rows.try_reserve_exact(DRAFT_CAP * rb)
-                        .map_err(|_| Error::OutOfMemory {
-                            bytes: DRAFT_CAP * rb,
-                        })?;
-                    rows.resize(vocab.len() * rb, 0);
-                    copy_head_rows(&self.output, vocab.tokens(0..vocab.len()), &mut rows);
-                    Some((vocab, rows))
-                }
-                None => None,
-            };
             Some(MtpState {
                 kv: kv()?,
                 rows: 0,
                 last: zeroed(c.n_embd)?,
-                head,
+                head: self.new_draft_head()?,
             })
         } else {
             None
@@ -955,6 +942,9 @@ impl<'a> Model<'a> {
         n: usize,
         pick: &mut dyn FnMut(&DraftLogits<'_>) -> TokenId,
     ) -> Vec<TokenId> {
+        if let Some(q4) = &self.qwen4exp {
+            return self.q4_draft(q4, state, next, n, pick);
+        }
         let (Some(mtp), Some(m)) = (&self.mtp, &mut state.mtp) else {
             return Vec::new();
         };
@@ -974,24 +964,58 @@ impl<'a> Model<'a> {
             // overwritten by the next rows entered
             hidden = self.mtp_block(mtp, &mut m.kv, row, 1, base + i);
             ops::rms_norm(&mut hidden, &mtp.head_norm, c.eps);
-            let x = Input::new(&hidden, 1);
-            tok = match &m.head {
-                Some((vocab, rows)) if !vocab.full() => {
-                    let w = Weight::new(self.output.ty, self.output.cols, vocab.len(), rows);
-                    pick(&DraftLogits {
-                        logits: &matmul_new(&w, &x),
-                        tokens: Some(vocab.tokens(0..vocab.len())),
-                    })
-                }
-                _ => pick(&DraftLogits {
-                    logits: &matmul_new(&self.output, &x),
-                    tokens: None,
-                }),
-            };
+            tok = self.pick_draft(m, &hidden, pick);
             drafts.push(tok);
         }
         m.rows = base + 1;
         drafts
+    }
+
+    fn new_draft_head(&self) -> Result<Option<(DraftVocab, Vec<u8>)>, Error> {
+        let Some(vocab) = DraftVocab::new(self.cfg.n_vocab) else {
+            return Ok(None);
+        };
+        let rb = self.output.data.len() / self.output.rows;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(DRAFT_CAP * rb)
+            .map_err(|_| Error::OutOfMemory {
+                bytes: DRAFT_CAP * rb,
+            })?;
+        rows.resize(vocab.len() * rb, 0);
+        copy_head_rows(&self.output, vocab.tokens(0..vocab.len()), &mut rows);
+        Ok(Some((vocab, rows)))
+    }
+
+    fn observe_draft_head(&self, state: &mut State, tokens: &[TokenId], pass: Pass) {
+        if let Some((vocab, rows)) = state.mtp.as_mut().and_then(|m| m.head.as_mut()) {
+            let added = vocab.observe(tokens, if pass == Pass::Verify { 1 } else { tokens.len() });
+            let rb = self.output.data.len() / self.output.rows;
+            rows.resize(vocab.len() * rb, 0);
+            let dst = &mut rows[added.start * rb..];
+            copy_head_rows(&self.output, vocab.tokens(added), dst);
+        }
+    }
+
+    fn pick_draft(
+        &self,
+        m: &MtpState,
+        hidden: &[f32],
+        pick: &mut dyn FnMut(&DraftLogits<'_>) -> TokenId,
+    ) -> TokenId {
+        let x = Input::new(hidden, 1);
+        match &m.head {
+            Some((vocab, rows)) if !vocab.full() => {
+                let w = Weight::new(self.output.ty, self.output.cols, vocab.len(), rows);
+                pick(&DraftLogits {
+                    logits: &matmul_new(&w, &x),
+                    tokens: Some(vocab.tokens(0..vocab.len())),
+                })
+            }
+            _ => pick(&DraftLogits {
+                logits: &matmul_new(&self.output, &x),
+                tokens: None,
+            }),
+        }
     }
 
     /// Append `tokens` provisionally and return the logits after each one.
@@ -1014,9 +1038,9 @@ impl<'a> Model<'a> {
             ls.keep(n, verified);
         }
         if let Some(m) = &mut state.mtp {
-            let e = self.cfg.n_embd;
+            let w = m.last.len();
             m.rows = m.rows.min(state.n_past - 1);
-            m.last.copy_from_slice(&v.hidden[(n - 1) * e..n * e]);
+            m.last.copy_from_slice(&v.hidden[(n - 1) * w..n * w]);
         }
     }
 
@@ -1044,13 +1068,7 @@ impl<'a> Model<'a> {
             state.draft + 1
         );
 
-        if let Some((vocab, rows)) = state.mtp.as_mut().and_then(|m| m.head.as_mut()) {
-            let added = vocab.observe(tokens, if pass == Pass::Verify { 1 } else { n });
-            let rb = self.output.data.len() / self.output.rows;
-            rows.resize(vocab.len() * rb, 0);
-            let dst = &mut rows[added.start * rb..];
-            copy_head_rows(&self.output, vocab.tokens(added), dst);
-        }
+        self.observe_draft_head(state, tokens, pass);
 
         let mut x = vec![0.0f32; n * e];
         for (t, &tok) in tokens.iter().enumerate() {
@@ -1707,7 +1725,8 @@ struct MtpState {
     kv: LayerState,
     /// rows entered: row `p` pairs token `p + 1` with the hidden state of token `p`
     rows: usize,
-    /// normalized hidden state of the last token, waiting for its successor
+    /// normalized hidden state (or `hc` streams for `qwen4exp`) of the last
+    /// token, waiting for its successor
     last: Vec<f32>,
     /// the output head rows of the draft vocabulary
     head: Option<(DraftVocab, Vec<u8>)>,

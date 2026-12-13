@@ -25,11 +25,11 @@
 //! over the previous tokens.
 
 use super::{
-    Cache, Config, Ffn, LayerState, Loader, Mixer, Model, State, Verify, dense_ffn, reserved,
-    zeroed,
+    Cache, Config, Ffn, LayerState, Loader, Mixer, Model, MtpState, State, Verify, dense_ffn,
+    reserved, zeroed,
 };
 use crate::Error;
-use crate::engine::Pass;
+use crate::engine::{DraftLogits, Pass};
 use crate::gguf::{Gguf, need, tensor};
 #[cfg(not(any(feature = "std", test)))]
 use crate::math::Float;
@@ -57,6 +57,8 @@ pub struct Qwen4ExpConfig {
     pub kpool: usize,
     /// per layer: whether its attention is sparse
     pub qsa: Vec<bool>,
+    /// whether the MTP layer's attention is sparse (has an indexer)
+    pub mtp_qsa: bool,
     pub ple: Option<PleConfig>,
 }
 
@@ -131,6 +133,25 @@ impl Qwen4ExpConfig {
             }
             (kpool, qsa[i]) = (r, true);
         }
+        let mtp_qsa = g
+            .tensors
+            .blk
+            .get(cfg.n_layer)
+            .is_some_and(|b| b.nextn.eh_proj.weight.is_some() && b.indexer.q_proj.weight.is_some());
+        if mtp_qsa {
+            if let Some(&r) = ratios.get(cfg.n_layer) {
+                let r = r as usize;
+                if r > 0 {
+                    if kpool != 0 && r != kpool {
+                        return Err(bad("sparse attention layers of different compress ratios"));
+                    }
+                    kpool = r;
+                }
+            }
+            if kpool == 0 {
+                return Err(bad("sparse MTP attention without compress ratio"));
+            }
+        }
         if kpool == 1 || (kpool > 0 && !top_k.is_multiple_of(kpool)) {
             return Err(bad("compress ratio of 1, or not dividing indexer.top_k"));
         }
@@ -183,6 +204,7 @@ impl Qwen4ExpConfig {
             top_k,
             kpool,
             qsa,
+            mtp_qsa,
             ple,
         })
     }
@@ -242,16 +264,30 @@ pub(crate) struct Q4Layer<'a> {
     pub(crate) ffn: Ffn<'a>,
 }
 
+/// The MTP head of `qwen4exp`: `[enorm(embedding) ‖ hnorm(streams)_s]`
+/// projected per stream into one full-attention (usually QSA) `Q4Layer`,
+/// then `head_hc` before the output head. Chained drafts feed back the
+/// layer's `hc`-stream output before `head_hc`.
+pub(crate) struct Q4Mtp<'a> {
+    pub(crate) enorm: Vec<f32>,
+    pub(crate) hnorm: Vec<f32>,
+    /// `[2 * n_embd, n_embd]` applied to each of the `hc` streams
+    pub(crate) eh_proj: Weight<'a>,
+    pub(crate) layer: Q4Layer<'a>,
+    pub(crate) head_hc: Hc<'a>,
+}
+
 pub(crate) struct Qwen4Exp<'a> {
     pub(crate) layers: Vec<Q4Layer<'a>>,
     /// the mixer before the output head
     pub(crate) head_hc: Hc<'a>,
     /// the n-gram embeddings' table, a row per (head, hash)
     pub(crate) table: Option<Weight<'a>>,
+    pub(crate) mtp: Option<Q4Mtp<'a>>,
 }
 
 /// The f32 values `qwen4exp` converts its small tensors to
-pub(crate) fn params(c: &Config, q: &Qwen4ExpConfig) -> usize {
+pub(crate) fn params(c: &Config, q: &Qwen4ExpConfig, has_mtp: bool) -> usize {
     let (e, hcd) = (c.n_embd, q.hc_dim(c.n_embd));
     let attention = 2 * c.head_dim + 2 * q.idx_dim;
     let delta_net = c.conv_kernel * c.conv_dim() + 2 * c.ssm_v_heads + c.ssm_state;
@@ -261,9 +297,14 @@ pub(crate) fn params(c: &Config, q: &Qwen4ExpConfig) -> usize {
         .map(|&r| 2 * hcd + if r { delta_net } else { attention })
         .sum();
     let ple = q.ple.as_ref().map_or(0, |p| 3 * hcd + p.conv_kernel * hcd);
+    let mtp = if has_mtp {
+        // enorm, hnorm, head_hc.norm, the layer's two hc norms, q/k norms and optional indexer norms
+        e + 4 * hcd + 2 * c.head_dim + if q.mtp_qsa { 2 * q.idx_dim } else { 0 }
+    } else {
+        0
+    };
     // the head mixer's norm, rope frequencies
-    let _ = e;
-    layers + ple + hcd + c.n_rot / 2
+    layers + ple + mtp + hcd + c.n_rot / 2
 }
 
 impl<'a> Model<'a> {
@@ -278,8 +319,7 @@ impl<'a> Model<'a> {
         } else {
             tok_embd
         };
-        let mut layers = Vec::with_capacity(cfg.n_layer);
-        for i in 0..cfg.n_layer {
+        let load_layer = |i: usize, recurrent: bool, is_qsa: bool, is_ple: bool| -> Result<Q4Layer<'a>, Error> {
             let b = |name: &str| -> Result<&crate::gguf::TensorInfo, Error> {
                 g.tensors
                     .get(&format!("blk.{i}.{name}"))
@@ -300,7 +340,7 @@ impl<'a> Model<'a> {
                     inject: Some(inject),
                 })
             };
-            let indexer = match q.qsa[i] {
+            let indexer = match is_qsa {
                 false => None,
                 true => Some(Indexer {
                     q: l.weight(b("indexer.q_proj.weight"), e, q.idx_heads * q.idx_dim)?,
@@ -310,7 +350,7 @@ impl<'a> Model<'a> {
                 }),
             };
             let ple = match &q.ple {
-                Some(p) if p.layer == i => Some(Ple {
+                Some(p) if is_ple => Some(Ple {
                     key: l.weight(b("ple_key.weight"), e, hcd)?,
                     value: l.weight(b("ple_value.weight"), e, e)?,
                     norm_key: l.vec(b("ple_norm_key.weight"), hcd)?,
@@ -320,15 +360,37 @@ impl<'a> Model<'a> {
                 }),
                 _ => None,
             };
-            layers.push(Q4Layer {
+            Ok(Q4Layer {
                 attn_hc: mixer_hc("attn")?,
                 ffn_hc: mixer_hc("ffn")?,
-                mixer: l.mixer(&cfg, i, cfg.recurrent[i])?,
+                mixer: l.mixer(&cfg, i, recurrent)?,
                 indexer,
                 ple,
                 ffn: l.ffn(&cfg, i)?,
-            });
+            })
+        };
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let is_ple = q.ple.as_ref().is_some_and(|p| p.layer == i);
+            layers.push(load_layer(i, cfg.recurrent[i], q.qsa[i], is_ple)?);
         }
+        let m = cfg.n_layer;
+        let mtp = if tensor!(t, blk[m].nextn.eh_proj.weight).is_ok() {
+            Some(Q4Mtp {
+                enorm: l.vec(tensor!(t, blk[m].nextn.enorm.weight), e)?,
+                hnorm: l.vec(tensor!(t, blk[m].nextn.hnorm.weight), hcd)?,
+                eh_proj: l.weight(tensor!(t, blk[m].nextn.eh_proj.weight), 2 * e, e)?,
+                layer: load_layer(m, false, q.mtp_qsa, false)?,
+                head_hc: Hc {
+                    norm: l.vec(tensor!(t, blk[m].nextn.hc_head_norm.weight), hcd)?,
+                    down: l.weight(tensor!(t, blk[m].nextn.hc_head_down.weight), hcd, rank)?,
+                    up: l.weight(tensor!(t, blk[m].nextn.hc_head_up.weight), rank, hcd)?,
+                    inject: None,
+                },
+            })
+        } else {
+            None
+        };
         let head_hc = Hc {
             norm: l.vec(tensor!(t, output_hc_norm.weight), hcd)?,
             down: l.weight(tensor!(t, output_hc_down.weight), hcd, rank)?,
@@ -358,7 +420,7 @@ impl<'a> Model<'a> {
             .collect();
         Ok(Model {
             fingerprint: g.fingerprint(),
-            memory: ModelMemory::from_gguf(g, &cfg, false),
+            memory: ModelMemory::from_gguf(g, &cfg, mtp.is_some()),
             tok_embd,
             output_norm: Vec::new(),
             output,
@@ -370,6 +432,7 @@ impl<'a> Model<'a> {
                 layers,
                 head_hc,
                 table,
+                mtp,
             })),
             control: None,
             cfg,
@@ -417,6 +480,30 @@ impl<'a> Model<'a> {
                 _ => inner,
             });
         }
+        let mtp = if draft > 0 && self.has_mtp() {
+            let n = context.saturating_mul(kv_dim);
+            let attn = LayerState::Attention {
+                k: reserved(n)?,
+                v: reserved(n)?,
+            };
+            let kv = if q.mtp_qsa {
+                LayerState::Qsa {
+                    kv: Box::new(attn),
+                    idx: reserved(context.saturating_mul(q.idx_dim))?,
+                    pooled: reserved(q.pools(context) * q.idx_dim)?,
+                }
+            } else {
+                attn
+            };
+            Some(MtpState {
+                kv,
+                rows: 0,
+                last: zeroed(q.hc_dim(c.n_embd))?,
+                head: self.new_draft_head()?,
+            })
+        } else {
+            None
+        };
         let state = State {
             layers,
             n_past: 0,
@@ -426,7 +513,7 @@ impl<'a> Model<'a> {
             window: 0,
             qsa_idx_dim: q.idx_dim,
             qsa_kpool: q.kpool,
-            mtp: None,
+            mtp,
             verify: None,
         };
         debug_assert_eq!(
@@ -459,6 +546,8 @@ impl<'a> Model<'a> {
             "verify of {n} tokens, {} at most",
             state.draft + 1
         );
+
+        self.observe_draft_head(state, tokens, pass);
 
         // the streams start as copies of the embedding
         let mut res = vec![0.0f32; n * hcd];
@@ -541,6 +630,10 @@ impl<'a> Model<'a> {
         }
         state.n_past += n;
 
+        if let (Some(mtp), Some(ms)) = (&m.mtp, &mut state.mtp) {
+            self.q4_mtp_enter(mtp, ms, tokens, pos0, &res);
+        }
+
         // the head mixer stands for the output norm: every row for verify, else the last
         let rows = match pass {
             Pass::Prefill => return Vec::new(),
@@ -550,9 +643,143 @@ impl<'a> Model<'a> {
         let (hidden, _) = self.hc_mix(&m.head_hc, &res[(n - rows) * hcd..], rows);
         let l = matmul_new(&self.output, &Input::new(&hidden, rows));
         if pass == Pass::Verify {
-            state.verify = Some(Verify { pos0, hidden });
+            state.verify = Some(Verify {
+                pos0,
+                hidden: if state.mtp.is_some() { res } else { Vec::new() },
+            });
         }
         l.chunks_exact(c.n_vocab).map(<[f32]>::to_vec).collect()
+    }
+
+    pub(super) fn q4_draft(
+        &self,
+        m: &Qwen4Exp<'_>,
+        state: &mut State,
+        next: TokenId,
+        n: usize,
+        pick: &mut dyn FnMut(&DraftLogits<'_>) -> TokenId,
+    ) -> Vec<TokenId> {
+        let (Some(mtp), Some(ms)) = (&m.mtp, &mut state.mtp) else {
+            return Vec::new();
+        };
+        assert_eq!(
+            ms.rows + 1,
+            state.n_past,
+            "draft must follow a forward pass or keep"
+        );
+        let base = ms.rows;
+        let mut drafts = Vec::with_capacity(n);
+        let (mut tok, mut hidden) = (next, ms.last.clone());
+        for i in 0..n.min(state.context - base) {
+            let row = self.q4_mtp_input(mtp, &[tok], &hidden);
+            hidden = self.q4_mtp_block(mtp, &mut ms.kv, &row, 1, base + i);
+            let (out, _) = self.hc_mix(&mtp.head_hc, &hidden, 1);
+            tok = self.pick_draft(ms, &out, pick);
+            drafts.push(tok);
+        }
+        ms.rows = base + 1;
+        drafts
+    }
+
+    /// The MTP input rows for `tokens` and the `hc`-stream hidden states before
+    /// them: `n * hc` rows of `[enorm(emb) ‖ hnorm(streams)_s]`, where `hnorm`
+    /// is one RMS norm over all `hc * n_embd` floats of a token
+    fn q4_mtp_input(&self, mtp: &Q4Mtp<'_>, tokens: &[TokenId], hidden: &[f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
+        let (e, hc, hcd) = (c.n_embd, q.hc, q.hc_dim(c.n_embd));
+        let mut rows = vec![0.0f32; tokens.len() * hc * 2 * e];
+        let mut emb = vec![0.0f32; e];
+        let mut hn = vec![0.0f32; hcd];
+        for ((out_tok, &tok), h) in rows
+            .chunks_exact_mut(hc * 2 * e)
+            .zip(tokens)
+            .zip(hidden.chunks_exact(hcd))
+        {
+            self.tok_embd.dequantize_row(tok as usize, &mut emb);
+            ops::rms_norm(&mut emb, &mtp.enorm, c.eps);
+            hn.copy_from_slice(h);
+            ops::rms_norm(&mut hn, &mtp.hnorm, c.eps);
+            for (s, row) in out_tok.chunks_exact_mut(2 * e).enumerate() {
+                row[..e].copy_from_slice(&emb);
+                row[e..].copy_from_slice(&hn[s * e..(s + 1) * e]);
+            }
+        }
+        rows
+    }
+
+    /// The MTP layer over `n` tokens from position `pos0`: returns the
+    /// `hc`-stream residual `[n][hc][n_embd]` before `head_hc`
+    fn q4_mtp_block(
+        &self,
+        mtp: &Q4Mtp<'_>,
+        kv: &mut LayerState,
+        input: &[f32],
+        n: usize,
+        pos0: usize,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
+        let hc = q.hc;
+        let mut res = matmul_new(&mtp.eh_proj, &Input::new(input, n * hc));
+        let (mixed, inject) = self.hc_mix(&mtp.layer.attn_hc, &res, n);
+        let out = match (&mtp.layer.mixer, kv) {
+            (Mixer::Attention(a), LayerState::Qsa { kv, idx, pooled }) => {
+                let LayerState::Attention { k, v } = &mut **kv else {
+                    unreachable!("the kv caches of a sparse attention")
+                };
+                let kv_dim = c.kv_dim();
+                k.truncate(pos0 * kv_dim);
+                v.truncate(pos0 * kv_dim);
+                let ix = mtp.layer.indexer.as_ref().expect("an indexer");
+                let sel = self.qsa_select(ix, &mixed, n, pos0, idx, pooled);
+                self.attention(a, &mixed, n, pos0, Cache::Full { k, v }, sel.as_deref())
+            }
+            (Mixer::Attention(a), LayerState::Attention { k, v }) => {
+                let kv_dim = c.kv_dim();
+                k.truncate(pos0 * kv_dim);
+                v.truncate(pos0 * kv_dim);
+                self.attention(a, &mixed, n, pos0, Cache::Full { k, v }, None)
+            }
+            _ => unreachable!("MTP layer / state kind mismatch"),
+        };
+        hc_combine(&mut res, &out, inject.as_deref().unwrap(), n, hc);
+        let (mixed, inject) = self.hc_mix(&mtp.layer.ffn_hc, &res, n);
+        let out = match &mtp.layer.ffn {
+            Ffn::Moe(mo) => self.moe(mo, &mixed, n),
+            Ffn::Dense { gate, up, down } => dense_ffn(gate, up, down, &Input::new(&mixed, n)),
+        };
+        hc_combine(&mut res, &out, inject.as_deref().unwrap(), n, hc);
+        res
+    }
+
+    /// Enter the MTP rows a pass completes, from the trunk's `hc`-stream
+    /// residuals `res` before `head_hc`
+    fn q4_mtp_enter(
+        &self,
+        mtp: &Q4Mtp<'_>,
+        m: &mut MtpState,
+        tokens: &[TokenId],
+        pos0: usize,
+        res: &[f32],
+    ) {
+        let c = &self.cfg;
+        let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
+        let hcd = q.hc_dim(c.n_embd);
+        let end = pos0 + tokens.len() - 1;
+        let first = m.rows;
+        debug_assert!(first + 1 >= pos0 && first <= pos0);
+        if first < end {
+            let mut h = Vec::with_capacity((end - first) * hcd);
+            if first < pos0 {
+                h.extend_from_slice(&m.last);
+            }
+            h.extend_from_slice(&res[(first.max(pos0) - pos0) * hcd..(end - pos0) * hcd]);
+            let input = self.q4_mtp_input(mtp, &tokens[first + 1 - pos0..], &h);
+            self.q4_mtp_block(mtp, &mut m.kv, &input, end - first, first);
+            m.rows = end;
+        }
+        m.last.copy_from_slice(&res[res.len() - hcd..]);
     }
 
     /// The input of a block from the streams `res` of `n` tokens, and the

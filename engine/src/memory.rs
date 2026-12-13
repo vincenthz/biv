@@ -12,6 +12,7 @@ use crate::Error;
 use crate::gguf::{Gguf, tensor};
 use crate::model::{Config, DRAFT_CAP, InklingConfig, Qwen4ExpConfig};
 use crate::prelude::*;
+use crate::quant::GgmlType;
 
 /// The memory of a model, without its sessions
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -58,7 +59,7 @@ fn params(c: &Config, has_mtp: bool) -> usize {
         return inkling_params(c, ink);
     }
     if let Some(q) = &c.qwen4exp {
-        return crate::model::qwen4exp::params(c, q);
+        return crate::model::qwen4exp::params(c, q, has_mtp);
     }
     let e = c.n_embd;
     let sinks = if c.attn_sinks { c.n_head } else { 0 };
@@ -171,7 +172,9 @@ pub enum Backend {
 pub(crate) struct Shape<'a> {
     pub(crate) cfg: &'a Config,
     pub(crate) has_mtp: bool,
-    /// bytes of a row of the output head
+    /// type and bytes of a row of the output head
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) head_ty: GgmlType,
     pub(crate) head_row_bytes: usize,
 }
 
@@ -351,8 +354,9 @@ impl Shape<'_> {
     ) -> SessionMemory {
         let c = self.cfg;
         let (e, kv_dim, hcd) = (c.n_embd, self.kv_dim(), q.hc_dim(c.n_embd));
-        let attention = self.attention_layers();
-        let qsa = q.qsa.iter().filter(|&&s| s).count();
+        let mtp = draft > 0 && self.has_mtp;
+        let attention = self.attention_layers() + mtp as usize;
+        let qsa = q.qsa.iter().filter(|&&s| s).count() + (mtp && q.mtp_qsa) as usize;
         let (conv, s) = self.delta_net_state();
         let state = 4 * (conv + s);
         let (ple_conv, ple_tokens) = match &q.ple {
@@ -389,8 +393,8 @@ impl Shape<'_> {
                 + qsa * idx
                 + ple_tokens * context,
             recurrent: self.delta_net_layers() * state + ple_conv,
-            draft_head: 0,
-            scratch: 0,
+            draft_head: if mtp { self.draft_head() } else { 0 },
+            scratch: if mtp { 4 * hcd } else { 0 },
             transient: saved + activations + logits,
             kv_per_token: attention * 2 * 4 * kv_dim
                 + qsa * crate::model::qwen4exp::qsa_bytes_per_token(q.idx_dim, q.kpool)
@@ -406,7 +410,8 @@ pub struct Footprint {
     pub cfg: Config,
     /// whether the file has an MTP head to draft tokens with
     pub has_mtp: bool,
-    /// bytes of a row of the output head
+    /// type and bytes of a row of the output head
+    pub head_ty: GgmlType,
     pub head_row_bytes: usize,
     model: ModelMemory,
 }
@@ -419,6 +424,7 @@ impl Footprint {
         let head = tensor!(t, output.weight).or(tensor!(t, token_embd.weight))?;
         Ok(Footprint {
             model: ModelMemory::from_gguf(g, &cfg, has_mtp),
+            head_ty: head.ty,
             head_row_bytes: head.ty.row_size(cfg.n_embd),
             has_mtp,
             cfg,
@@ -429,6 +435,7 @@ impl Footprint {
         Shape {
             cfg: &self.cfg,
             has_mtp: self.has_mtp,
+            head_ty: self.head_ty,
             head_row_bytes: self.head_row_bytes,
         }
     }
