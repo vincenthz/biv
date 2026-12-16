@@ -1857,6 +1857,7 @@ impl MetalEngine<'_> {
                 n_embd: c.n_embd as i32,
                 k: k as i32,
                 shared: 0,
+                overwrite: 0,
             },
         );
         MetalEngine::bind(enc, &[B::at(&s.y), B::at(&m.out), B::at(&m.weights)]);

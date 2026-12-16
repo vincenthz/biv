@@ -46,7 +46,7 @@ impl GpuCvec {
 use crate::model::qwen4exp::{Hc, Qwen4Exp, Qwen4ExpConfig, ngram_rows};
 
 /// Tokens whose sparse attention blocks are scored at once
-const QSA_ROWS: usize = 64;
+const QSA_ROWS: usize = 256;
 /// Most rows of the n-gram conv's history the kernel holds
 const MAX_HIST: usize = 16;
 
@@ -65,8 +65,22 @@ struct HcFuseArgs {
     hc: i32,
     rank: i32,
     n_inject: i32,
+    has_prev: i32,
+    n_rows: i32,
     eps: f32,
     inv: f32,
+}
+
+#[derive(Clone, Copy)]
+enum HcKind {
+    Bf16,
+    Q8_0,
+}
+
+#[derive(Clone, Copy)]
+enum InjSlot {
+    Inject,
+    Gate,
 }
 
 /// Passes of at most this many tokens mix the streams with the fused
@@ -161,8 +175,8 @@ pub(super) struct GpuHc {
     down: GpuWeight,
     up: GpuWeight,
     inject: Option<GpuWeight>,
-    /// whether the fused kernels take it: bf16 weights of their shapes
-    fused: bool,
+    /// whether the fused kernels take it: bf16 or q8_0 weights of their shapes
+    fused: Option<HcKind>,
 }
 
 fn weight_b(w: &GpuWeight) -> B<'_> {
@@ -177,16 +191,25 @@ impl GpuHc {
             None => None,
         };
         let (k, rank) = (hc * e, down.rows);
-        let bf16 = |w: &GpuWeight, rows: usize, cols: usize| {
-            w.ty == GgmlType::BF16 && w.rows == rows && w.cols == cols
+        let shaped = |w: &GpuWeight, ty: GgmlType, rows: usize, cols: usize| {
+            w.ty == ty && w.rows == rows && w.cols == cols
         };
-        let fused = e.is_multiple_of(4)
-            && hc <= 8
-            && rank.is_multiple_of(2)
-            && rank <= 1024
-            && bf16(&down, rank, k)
-            && bf16(&up, k, rank)
-            && inject.as_ref().is_none_or(|w| bf16(w, hc, k));
+        let all_ty = |ty: GgmlType| {
+            shaped(&down, ty, rank, k)
+                && shaped(&up, ty, k, rank)
+                && inject.as_ref().is_none_or(|w| shaped(w, ty, hc, k))
+        };
+        let fused = if hc <= 8 && rank <= 1024 {
+            if e.is_multiple_of(32) && rank.is_multiple_of(32) && all_ty(GgmlType::Q8_0) {
+                Some(HcKind::Q8_0)
+            } else if e.is_multiple_of(4) && rank.is_multiple_of(2) && all_ty(GgmlType::BF16) {
+                Some(HcKind::Bf16)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(GpuHc {
             norm: upload(device, &h.norm)?,
             down,
@@ -652,8 +675,18 @@ impl MetalEngine<'_> {
         }
     }
 
+    fn inj_buf<'a>(qs: &'a Q4Scratch, slot: InjSlot) -> B<'a> {
+        match slot {
+            InjSlot::Inject => B::at(&qs.inject),
+            InjSlot::Gate => B::at(&qs.gate),
+        }
+    }
+
     /// The block input of the streams `res` of `rows` tokens into `out`,
-    /// and the streams' write logits into `qs.inject`
+    /// and the streams' write logits into the returned [`InjSlot`]. When
+    /// `pending` is set, folds the previous block's `hc_combine` into the
+    /// fused kernels (or flushes it before the unfused path).
+    #[allow(clippy::too_many_arguments)]
     fn encode_hc_mix(
         &self,
         enc: &Encoder,
@@ -662,12 +695,23 @@ impl MetalEngine<'_> {
         res: B<'_>,
         rows: usize,
         out: B<'_>,
-    ) {
+        pending: Option<(B<'_>, InjSlot)>,
+    ) -> InjSlot {
         let c = self.cfg();
         let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
         let (e, hcd) = (c.n_embd, q.hc_dim(c.n_embd));
         let (xn, lo, gate) = (B::at(&qs.xn), B::at(&qs.lo), B::at(&qs.gate));
-        if rows <= HC_FUSE_ROWS && h.fused {
+        if rows <= HC_FUSE_ROWS
+            && let Some(kind) = h.fused
+        {
+            let out_slot = match pending {
+                Some((_, InjSlot::Inject)) => InjSlot::Gate,
+                _ => InjSlot::Inject,
+            };
+            let (has_prev, prev_y, prev_inj) = match pending {
+                Some((py, ps)) => (1, py, Self::inj_buf(qs, ps)),
+                None => (0, res, res),
+            };
             // the streams' scales in `xn`
             let n_inject = h.inject.as_ref().map_or(0, |w| w.rows);
             Self::args(
@@ -677,40 +721,96 @@ impl MetalEngine<'_> {
                     hc: q.hc as i32,
                     rank: q.hc_rank as i32,
                     n_inject: n_inject as i32,
+                    has_prev,
+                    n_rows: rows as i32,
                     eps: c.eps,
                     inv: 1.0 / q.hc as f32,
                 },
             );
             let w = weight_b;
             let inject = h.inject.as_ref().map_or(w(&h.down), w);
-            Self::bind(
-                enc,
-                &[
-                    res,
-                    B::at(&h.norm),
-                    w(&h.down),
-                    inject,
-                    lo,
-                    B::at(&qs.inject),
-                    xn,
-                ],
-            );
-            self.dispatch(
-                enc,
-                Kernel::HcDown,
-                [q.hc_rank + n_inject, rows, 1],
-                [32 * HC_NSG, 1, 1],
-                0,
-            );
-            Self::bind(enc, &[res, B::at(&h.norm), w(&h.up), lo, xn, out]);
-            self.dispatch(
-                enc,
-                Kernel::HcUpMix,
-                [e.div_ceil(HC_NSG * HC_NJ), rows, 1],
-                [32 * HC_NSG, 1, 1],
-                0,
-            );
-            return;
+            match kind {
+                HcKind::Bf16 => {
+                    Self::bind(
+                        enc,
+                        &[
+                            res,
+                            B::at(&h.norm),
+                            w(&h.down),
+                            inject,
+                            lo,
+                            Self::inj_buf(qs, out_slot),
+                            xn,
+                            prev_y,
+                            prev_inj,
+                        ],
+                    );
+                    self.dispatch(
+                        enc,
+                        Kernel::HcDown,
+                        [q.hc_rank + n_inject, rows, 1],
+                        [32 * HC_NSG, 1, 1],
+                        0,
+                    );
+                    Self::bind(
+                        enc,
+                        &[res, B::at(&h.norm), w(&h.up), lo, xn, out, prev_y, prev_inj],
+                    );
+                    self.dispatch(
+                        enc,
+                        Kernel::HcUpMix,
+                        [e.div_ceil(HC_NSG * HC_NJ), rows, 1],
+                        [32 * HC_NSG, 1, 1],
+                        0,
+                    );
+                }
+                HcKind::Q8_0 => {
+                    Self::bind(enc, &[res, B::at(&h.norm), xn, prev_y, prev_inj]);
+                    self.dispatch(
+                        enc,
+                        Kernel::HcNormCombine,
+                        [rows * q.hc, 1, 1],
+                        [256, 1, 1],
+                        0,
+                    );
+                    Self::bind(
+                        enc,
+                        &[
+                            xn,
+                            w(&h.down),
+                            inject,
+                            lo,
+                            Self::inj_buf(qs, out_slot),
+                        ],
+                    );
+                    let (k_down, k_up) = match rows {
+                        1 => (Kernel::HcDownQ8_0, Kernel::HcUpMixQ8_0),
+                        2 => (Kernel::HcDownQ8_0_2, Kernel::HcUpMixQ8_0_2),
+                        3 => (Kernel::HcDownQ8_0_3, Kernel::HcUpMixQ8_0_3),
+                        4 => (Kernel::HcDownQ8_0_4, Kernel::HcUpMixQ8_0_4),
+                        _ => unreachable!("rows <= HC_FUSE_ROWS"),
+                    };
+                    self.dispatch(
+                        enc,
+                        k_down,
+                        [(q.hc_rank + n_inject).div_ceil(2), 1, 1],
+                        [32 * HC_NSG, 1, 1],
+                        0,
+                    );
+                    Self::bind(enc, &[xn, w(&h.up), lo, out]);
+                    self.dispatch(
+                        enc,
+                        k_up,
+                        [e.div_ceil(HC_NSG * HC_NJ), 1, 1],
+                        [32 * HC_NSG, 1, 1],
+                        4 * rows * q.hc_rank,
+                    );
+                }
+            }
+            return out_slot;
+        }
+        if let Some((py, ps)) = pending {
+            self.encode_hc_combine(enc, qs, res, py, ps, rows);
         }
         Self::args(enc, &self.hc_args(rows, e));
         Self::bind(enc, &[res, B::at(&h.norm), xn]);
@@ -741,14 +841,23 @@ impl MetalEngine<'_> {
             0,
         );
         let _ = hcd;
+        InjSlot::Inject
     }
 
     /// Add a block's output `y` of `rows` tokens to the streams `res`
-    fn encode_hc_combine(&self, enc: &Encoder, qs: &Q4Scratch, res: B<'_>, y: B<'_>, rows: usize) {
+    fn encode_hc_combine(
+        &self,
+        enc: &Encoder,
+        qs: &Q4Scratch,
+        res: B<'_>,
+        y: B<'_>,
+        inj: InjSlot,
+        rows: usize,
+    ) {
         let c = self.cfg();
         let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
         Self::args(enc, &self.hc_args(rows, c.n_embd));
-        Self::bind(enc, &[res, y, B::at(&qs.inject)]);
+        Self::bind(enc, &[res, y, Self::inj_buf(qs, inj)]);
         let hcd = q.hc_dim(c.n_embd);
         self.dispatch(
             enc,
@@ -915,13 +1024,24 @@ impl MetalEngine<'_> {
                 let visible = (pos0 + c0 + cn) / kp;
                 Self::args(enc, &args);
                 Self::bind(enc, &[iq.f32_off(c0 * qd), B::at(pooled), B::at(score)]);
-                self.dispatch(
-                    enc,
-                    Kernel::QsaScore,
-                    [visible.div_ceil(nsg), cn, 1],
-                    [32 * nsg, 1, 1],
-                    0,
-                );
+                if cn >= 8 && d <= 128 && d.is_multiple_of(32) {
+                    let shmem = 4 * (32 * d + 32 * 32);
+                    self.dispatch(
+                        enc,
+                        Kernel::QsaScoreTiled,
+                        [visible.div_ceil(32), cn.div_ceil(32), 1],
+                        [128, 1, 1],
+                        shmem,
+                    );
+                } else {
+                    self.dispatch(
+                        enc,
+                        Kernel::QsaScore,
+                        [visible.div_ceil(nsg), cn, 1],
+                        [32 * nsg, 1, 1],
+                        0,
+                    );
+                }
                 Self::args(enc, &args);
                 Self::bind(
                     enc,
@@ -942,12 +1062,13 @@ impl MetalEngine<'_> {
         out
     }
 
-    /// One `qwen4exp` layer over the `hc`-stream residual `res` of `n` tokens
+    /// One `qwen4exp` layer over the `hc`-stream residual `res` of `n` tokens.
+    /// Returns the pending `(ffn_out, inject_slot)` to be combined into `res`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_q4_layer(
+    fn encode_q4_layer<'a>(
         &self,
         enc: &Encoder,
-        s: &Scratch,
+        s: &'a Scratch,
         qs: &Q4Scratch,
         layer: &Q4GpuLayer,
         res: B<'_>,
@@ -955,32 +1076,22 @@ impl MetalEngine<'_> {
         slots: &[(&Q4Slot, &Seg<'_>)],
         score: &[Option<&Buffer>],
         n: usize,
-    ) {
-        let e = self.cfg().n_embd;
+        pending: Option<(B<'a>, InjSlot)>,
+    ) -> (B<'a>, InjSlot) {
         let (x, h, y) = (B::at(&s.x), B::at(&s.h), B::at(&s.y));
-        self.encode_hc_mix(enc, qs, &layer.attn_hc, res, n, h);
+        let attn_inj = self.encode_hc_mix(enc, qs, &layer.attn_hc, res, n, h, pending);
         let sel = layer
             .indexer
             .as_ref()
             .map(|ix| self.encode_qsa(enc, s, qs, ix, slots, score));
         self.encode_mixer(enc, s, &layer.mixer, segs, n, sel.as_deref());
-        self.encode_hc_combine(enc, qs, res, y, n);
-        self.encode_hc_mix(enc, qs, &layer.ffn_hc, res, n, h);
+        let ffn_inj = self.encode_hc_mix(enc, qs, &layer.ffn_hc, res, n, h, Some((y, attn_inj)));
         let out = match &layer.ffn {
             GpuFfn::Dense { gate, up, down } => {
                 self.encode_dense_ffn(enc, s, gate, up, down, n, y);
                 y
             }
             GpuFfn::Moe(m) => {
-                Self::args(enc, &EltArgs { n: (n * e) as i32 });
-                Self::bind(enc, &[x]);
-                self.dispatch(
-                    enc,
-                    Kernel::FillZero,
-                    [(n * e).div_ceil(256), 1, 1],
-                    [256, 1, 1],
-                    0,
-                );
                 self.encode_moe(
                     enc,
                     s,
@@ -990,11 +1101,149 @@ impl MetalEngine<'_> {
                     m.shared.as_ref(),
                     n,
                     x,
+                    true,
                 );
                 x
             }
         };
-        self.encode_hc_combine(enc, qs, res, out, n);
+        (out, ffn_inj)
+    }
+
+    /// Prime the `qwen4exp` MTP layer's KV cache (and QSA indexer keys) for
+    /// `rows` tokens starting at `pos0`, skipping dead query/attention/FFN work
+    /// whose output is discarded.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_q4_mtp_prime(
+        &self,
+        enc: &Encoder,
+        s: &Scratch,
+        qs: &Q4Scratch,
+        layer: &Q4GpuLayer,
+        mtp_res: B<'_>,
+        seg: &Seg<'_>,
+        qslot: &Q4Slot,
+        score: Option<&Buffer>,
+    ) {
+        let (GpuMixer::Attention {
+            wk,
+            wv,
+            q_norm,
+            k_norm,
+            rope,
+            window,
+            ..
+        }, LayerState::Attention { k: kc, v: vc, ring }) = (&layer.mixer, seg.ls)
+        else {
+            let segs = [Seg {
+                ls: seg.ls,
+                row0: seg.row0,
+                n: seg.n,
+                pos0: seg.pos0,
+                slot: seg.slot,
+                slots: seg.slots,
+                context: seg.context,
+                save: seg.save,
+            }];
+            let _ = self.encode_q4_layer(
+                enc,
+                s,
+                qs,
+                layer,
+                mtp_res,
+                &segs,
+                &[(qslot, &segs[0])],
+                &[score],
+                seg.n,
+                None,
+            );
+            return;
+        };
+        let c = self.cfg();
+        let q = c.qwen4exp.as_ref().expect("a qwen4exp config");
+        let hd = c.head_dim;
+        let rows = seg.n;
+        let pos0 = seg.pos0;
+        let h = B::at(&s.h);
+
+        let _ = self.encode_hc_mix(enc, qs, &layer.attn_hc, mtp_res, rows, h, None);
+
+        self.concurrent(|| {
+            if let (Some(ix), Q4Slot::Qsa { idx, .. }) = (&layer.indexer, qslot) {
+                self.matmul(enc, &ix.k, h, rows, B::at(idx).f32_off(pos0 * q.idx_dim));
+            }
+            self.matmul(enc, wk, h, rows, B::at(&s.k));
+            self.matmul(enc, wv, h, rows, B::at(&s.v));
+        });
+
+        self.concurrent(|| {
+            if let (Some(ix), Q4Slot::Qsa { idx, pooled }) = (&layer.indexer, qslot) {
+                let kp = q.kpool;
+                let pool0 = pos0 / kp;
+                let pools = (pos0 + rows) / kp - pool0;
+                if pools > 0 {
+                    let args = QsaArgs {
+                        d: q.idx_dim as i32,
+                        heads: q.idx_heads as i32,
+                        kpool: kp as i32,
+                        n_rot: c.n_rot as i32,
+                        pos0: pos0 as i32,
+                        n: rows as i32,
+                        pool0: pool0 as i32,
+                        pools: pools as i32,
+                        n_top: (q.top_k / kp) as i32,
+                        eps: c.eps,
+                        scale: 1.0 / (q.idx_dim as f32).sqrt(),
+                        score_stride: q.pools(seg.context).max(1) as i32,
+                        sel_stride: sel_stride(q) as i32,
+                    };
+                    Self::args(enc, &args);
+                    Self::bind(
+                        enc,
+                        &[
+                            B::at(idx),
+                            B::at(&ix.k_norm),
+                            B::at(&self.inv_freq),
+                            B::at(pooled),
+                        ],
+                    );
+                    self.dispatch(enc, Kernel::QsaPool, [pools, 1, 1], [32, 1, 1], 0);
+                }
+            }
+            // K/V-only AttnPrep (`n_head = 0` skips queries and writes only k_cache & v_cache)
+            let args = AttnArgs {
+                n_head: 0,
+                n_kv: c.n_head_kv as i32,
+                hd: hd as i32,
+                n_rot: if *rope { c.n_rot as i32 } else { 0 },
+                pos0: pos0 as i32,
+                eps: c.eps,
+                scale: 1.0 / (hd as f32).sqrt(),
+                splits: 1,
+                chunk: 1,
+                n: rows as i32,
+                gated: c.attn_gate as i32,
+                window: window.map_or(0, |w| w as i32),
+                lo: 0,
+                mask: ring.map_or(-1, |r| r as i32 - 1),
+                sinks: 0,
+            };
+            MetalEngine::args(enc, &args);
+            MetalEngine::bind(
+                enc,
+                &[
+                    B::at(&s.a1),
+                    B::at(&s.k),
+                    B::at(&s.v),
+                    B::at(q_norm),
+                    B::at(k_norm),
+                    B::at(&self.inv_freq),
+                    B::at(&s.q),
+                    B::at(kc),
+                    B::at(vc),
+                ],
+            );
+            self.dispatch(enc, Kernel::AttnPrep, [c.n_head_kv, rows, 1], [32, 1, 1], 0);
+        });
     }
 
     /// Build the `qwen4exp` MTP input rows `[rows * hc][2 * e]` in `ms.input`
@@ -1135,6 +1384,7 @@ impl MetalEngine<'_> {
                 .iter()
                 .map(|(seq, _, _)| seq.q4.as_ref().unwrap().score.as_ref())
                 .collect();
+            let mut pending: Option<(B<'_>, InjSlot)> = None;
             for (i, layer) in g4.layers.iter().enumerate() {
                 let segs: Vec<Seg<'_>> = items
                     .iter()
@@ -1157,16 +1407,36 @@ impl MetalEngine<'_> {
                     .collect();
 
                 if let Some(p) = &layer.ple {
+                    if let Some((py, ps)) = pending.take() {
+                        self.encode_hc_combine(enc, qs, res, py, ps, n);
+                    }
                     self.encode_ple(enc, qs, p, &slots, n);
                 }
 
-                self.encode_q4_layer(enc, s, qs, layer, res, &segs, &slots, &scores, n);
-                // every stream steered
-                self.encode_cvec(enc, i, res, n * q.hc);
+                pending = Some(self.encode_q4_layer(
+                    enc, s, qs, layer, res, &segs, &slots, &scores, n, pending,
+                ));
+                if self.cvec.as_ref().is_some_and(|cv| cv.layers[i].is_some()) {
+                    if let Some((py, ps)) = pending.take() {
+                        self.encode_hc_combine(enc, qs, res, py, ps, n);
+                    }
+                    // every stream steered
+                    self.encode_cvec(enc, i, res, n * q.hc);
+                }
             }
 
             // the head mixer stands for the output norm: the rows with
-            // logits, gathered in `h`
+            // logits, gathered in `h`. When the head covers every row of the
+            // pass and uses the fused kernels, fold the last layer's combine
+            // straight into it; otherwise flush the combine first.
+            let fold_head = pending.is_some()
+                && items.len() == 1
+                && places[0].n == logit_rows
+                && n <= HC_FUSE_ROWS
+                && g4.head.fused.is_some();
+            if !fold_head && let Some((py, ps)) = pending.take() {
+                self.encode_hc_combine(enc, qs, res, py, ps, n);
+            }
             for ((_, _, pass), p) in items.iter().zip(&places) {
                 let rows = match pass {
                     Pass::Prefill => continue,
@@ -1174,7 +1444,15 @@ impl MetalEngine<'_> {
                     Pass::Verify => p.n,
                 };
                 let from = res.f32_off((p.row0 + p.n - rows) * hcd);
-                self.encode_hc_mix(enc, qs, &g4.head, from, rows, h.f32_off(p.logit0 * e));
+                self.encode_hc_mix(
+                    enc,
+                    qs,
+                    &g4.head,
+                    from,
+                    rows,
+                    h.f32_off(p.logit0 * e),
+                    pending.take(),
+                );
             }
             if logit_rows > 0 {
                 self.matmul(enc, &self.output, h, logit_rows, B::at(&s.logits));
@@ -1194,7 +1472,7 @@ impl MetalEngine<'_> {
                     let embs = B(&ms.emb, 4 * p.row0 * e);
                     self.encode_q4_mtp_input(enc, gm, ms, embs, rows, prev, rest);
                     self.matmul(enc, &gm.eh_proj, B::at(&ms.input), rows * q.hc, mtp_res);
-                    let segs = [Seg {
+                    let seg = Seg {
                         ls: &m.kv,
                         row0: 0,
                         n: rows,
@@ -1203,19 +1481,18 @@ impl MetalEngine<'_> {
                         slots: seq.slots,
                         save: false,
                         context: seq.context,
-                    }];
+                    };
                     let q4s = seq.q4.as_ref().expect("a qwen4exp sequence");
                     let qslot = q4s.mtp_qsa.as_ref().unwrap_or(&Q4Slot::Plain);
-                    self.encode_q4_layer(
+                    self.encode_q4_mtp_prime(
                         enc,
                         s,
                         qs,
                         &gm.layer,
                         mtp_res,
-                        &segs,
-                        &[(qslot, &segs[0])],
-                        &[q4s.score.as_ref()],
-                        rows,
+                        &seg,
+                        qslot,
+                        q4s.score.as_ref(),
                     );
                 }
             }
@@ -1301,7 +1578,7 @@ impl MetalEngine<'_> {
                     save: false,
                     context: seq.context,
                 }];
-                self.encode_q4_layer(
+                let pending = self.encode_q4_layer(
                     enc,
                     s,
                     qs,
@@ -1311,8 +1588,9 @@ impl MetalEngine<'_> {
                     &[(qslot, &segs[0])],
                     &[q4s.score.as_ref()],
                     1,
+                    None,
                 );
-                self.encode_hc_mix(enc, qs, &gm.head, chain, 1, B::at(&s.h));
+                self.encode_hc_mix(enc, qs, &gm.head, chain, 1, B::at(&s.h), Some(pending));
                 let head = match &m.head {
                     Some((vocab, buf)) if !vocab.full() => Some(GpuWeight {
                         buf: buf.clone(),

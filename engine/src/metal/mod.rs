@@ -181,6 +181,7 @@ struct CombineArgs {
     n_embd: i32,
     k: i32,
     shared: i32,
+    overwrite: i32,
 }
 
 #[repr(C)]
@@ -305,8 +306,14 @@ kernels! {
     MvQ4_0 => "mv_q4_0",
     MvQ4_1 => "mv_q4_1",
     MvQ8_0 => "mv_q8_0",
+    MvNQ8_0_2 => "mv_n_q8_0_2",
+    MvNQ8_0_3 => "mv_n_q8_0_3",
+    MvNQ8_0_4 => "mv_n_q8_0_4",
     MvQ5K => "mv_q5_K",
     MvQ6K => "mv_q6_K",
+    MvN2Q6K => "mv_n_q6_K_2",
+    MvN3Q6K => "mv_n_q6_K_3",
+    MvN4Q6K => "mv_n_q6_K_4",
     MvF32 => "mv_f32",
     MvF16 => "mv_f16",
     MvBf16 => "mv_bf16",
@@ -357,6 +364,7 @@ kernels! {
     AttnFlashSplit => format!("attn_flash_split_{hd}"),
     SsmConv => "ssm_conv",
     Gdn128 => "gdn_128",
+    Gdn128Prefill => "gdn_128_prefill",
     MvIdQ4_0 => "mv_id_q4_0",
     MvIdQ4_1 => "mv_id_q4_1",
     MvIdQ8_0 => "mv_id_q8_0",
@@ -366,6 +374,7 @@ kernels! {
     MvIdF16 => "mv_id_f16",
     MvIdBf16 => "mv_id_bf16",
     MvIdQ4K => "mv_id_q4_K",
+    MvIdSwigluQ4K => "mv_id_swiglu_q4_K",
     MvIdQ5_0 => "mv_id_q5_0",
     MvIdQ2_0 => "mv_id_q2_0",
     MvIdQ3K => "mv_id_q3_K",
@@ -430,20 +439,31 @@ kernels! {
     InkConvState => "ink_conv_state",
     // qwen4exp, see `qwen4exp.rs`
     HcNorm => "hc_norm",
+    HcNormCombine => "hc_norm_combine",
     HcSilu => "hc_silu",
     HcMix => "hc_mix",
     HcCombine => "hc_combine",
     HcDown => "hc_down",
+    HcDownQ8_0 => "hc_down_q8_0",
+    HcDownQ8_0_2 => "hc_down_q8_0_2",
+    HcDownQ8_0_3 => "hc_down_q8_0_3",
+    HcDownQ8_0_4 => "hc_down_q8_0_4",
     HcUpMix => "hc_up_mix",
+    HcUpMixQ8_0 => "hc_up_mix_q8_0",
+    HcUpMixQ8_0_2 => "hc_up_mix_q8_0_2",
+    HcUpMixQ8_0_3 => "hc_up_mix_q8_0_3",
+    HcUpMixQ8_0_4 => "hc_up_mix_q8_0_4",
     CvecApply => "cvec_apply",
     PleGate => "ple_gate",
     PleConv => "ple_conv",
     QsaPool => "qsa_pool",
     QsaQuery => "qsa_query",
     QsaScore => "qsa_score",
+    QsaScoreTiled => "qsa_score_tiled",
     QsaSelect => "qsa_select",
     Q4MtpInput => "q4_mtp_input",
     AttnSel => "attn_sel",
+    AttnSelFlash => format!("attn_sel_flash_{hd}"),
     RmsNormSig => "rms_norm_sig",
     FillZero => "fill_zero",
 }
@@ -464,18 +484,32 @@ fn mv_kernel(ty: GgmlType) -> Option<(Kernel, usize, usize)> {
     Some(match ty {
         GgmlType::Q4_0 => (Kernel::MvQ4_0, 8, 64),
         GgmlType::Q4_1 => (Kernel::MvQ4_1, 8, 64),
-        GgmlType::Q8_0 => (Kernel::MvQ8_0, 2, 128),
-        GgmlType::Q5K => (Kernel::MvQ5K, 2, 64),
-        GgmlType::Q6K => (Kernel::MvQ6K, 4, 64),
+        GgmlType::Q8_0 => (Kernel::MvQ8_0, 8, 64),
+        GgmlType::Q5K => (Kernel::MvQ5K, 8, 128),
+        GgmlType::Q6K => (Kernel::MvQ6K, 8, 64),
         GgmlType::F32 => (Kernel::MvF32, 4, 128),
         GgmlType::F16 => (Kernel::MvF16, 4, 128),
         GgmlType::BF16 => (Kernel::MvBf16, 4, 128),
-        GgmlType::Q4K => (Kernel::MvQ4K, 2, 128),
+        GgmlType::Q4K => (Kernel::MvQ4K, 8, 128),
         GgmlType::Q5_0 => (Kernel::MvQ5_0, 2, 128),
         GgmlType::Q2_0 => (Kernel::MvQ2_0, 16, 128),
         GgmlType::Q3K => (Kernel::MvQ3K, 2, 128),
         GgmlType::IQ4NL => (Kernel::MvIQ4NL, 2, 128),
         GgmlType::IQ4XS => (Kernel::MvIQ4XS, 2, 128),
+        _ => return None,
+    })
+}
+
+/// Multi-row matvec kernels (`n = 2..=4`): read each weight block once across
+/// all `n` tokens, specialized on compile-time `n` to avoid register spilling.
+fn mv_n_kernel(ty: GgmlType, n: usize) -> Option<(Kernel, usize, usize)> {
+    Some(match (ty, n) {
+        (GgmlType::Q8_0, 2) => (Kernel::MvNQ8_0_2, 8, 64),
+        (GgmlType::Q8_0, 3) => (Kernel::MvNQ8_0_3, 8, 128),
+        (GgmlType::Q8_0, 4) => (Kernel::MvNQ8_0_4, 8, 128),
+        (GgmlType::Q6K, 2) => (Kernel::MvN2Q6K, 8, 64),
+        (GgmlType::Q6K, 3) => (Kernel::MvN3Q6K, 4, 64),
+        (GgmlType::Q6K, 4) => (Kernel::MvN4Q6K, 4, 64),
         _ => return None,
     })
 }
@@ -1029,6 +1063,10 @@ impl<'m> MetalEngine<'m> {
         };
         Self::args(enc, &args);
         Self::bind(enc, &[B(&w.buf, w.offset), x, out]);
+        if let Some((name, rows_per_tg, threads)) = mv_n_kernel(w.ty, n) {
+            self.dispatch(enc, name, [w.rows.div_ceil(rows_per_tg), 1, 1], [threads, 1, 1], 0);
+            return;
+        }
         match mv_kernel(w.ty) {
             // the float32 weights are small vectors' projections, too few rows to fill mmv
             Some((name, rows_per_tg, threads))
@@ -2662,6 +2700,7 @@ impl MetalEngine<'_> {
                 m.shared.as_ref(),
                 n,
                 x,
+                false,
             ),
         }
     }
@@ -2760,7 +2799,11 @@ impl MetalEngine<'_> {
                             B::at(&s.o).f32_off(r * hv * sd),
                         ],
                     );
-                    self.dispatch(enc, Kernel::Gdn128, [sd / 4, hv, 1], [32, 4, 1], 0);
+                    if g.n >= 16 && !g.save {
+                        self.dispatch(enc, Kernel::Gdn128Prefill, [sd / 32, hv, 1], [32, 8, 1], 0);
+                    } else {
+                        self.dispatch(enc, Kernel::Gdn128, [sd / 4, hv, 1], [32, 4, 1], 0);
+                    }
                 }
 
                 // norm(o) * silu(z) (or sigmoid(z)), per head, in place
@@ -2933,10 +2976,27 @@ impl MetalEngine<'_> {
                         };
                         MetalEngine::args(enc, &args);
                         MetalEngine::bind(enc, &[q, B::at(kc), B::at(vc), sb.sel, sb.count, qg, o]);
-                        let max_sg =
-                            self.k.get(Kernel::AttnSel).maxTotalThreadsPerThreadgroup() / 32;
-                        let nsg = ATTN_SEL_NSG.min(max_sg);
-                        self.dispatch(enc, Kernel::AttnSel, [c.n_head, n, 1], [32 * nsg, 1, 1], 0);
+                        if hd == 128 || hd == 256 {
+                            let shmem = 2 * (16 + 32) * hd + 4 * (16 * 32 + 16 + 32);
+                            self.dispatch(
+                                enc,
+                                Kernel::AttnSelFlash,
+                                [n, c.n_head_kv, group.div_ceil(16)],
+                                [128, 1, 1],
+                                shmem,
+                            );
+                        } else {
+                            let max_sg =
+                                self.k.get(Kernel::AttnSel).maxTotalThreadsPerThreadgroup() / 32;
+                            let nsg = ATTN_SEL_NSG.min(max_sg);
+                            self.dispatch(
+                                enc,
+                                Kernel::AttnSel,
+                                [c.n_head, n, 1],
+                                [32 * nsg, 1, 1],
+                                0,
+                            );
+                        }
                     } else if n >= ATTN_FLASH_MIN {
                         MetalEngine::args(enc, &args);
                         MetalEngine::bind(enc, &[q, B::at(kc), B::at(vc), qg, o, B::at(sinks)]);
@@ -3032,6 +3092,7 @@ impl MetalEngine<'_> {
         shared: Option<&GpuShared>,
         n: usize,
         acc: B<'_>,
+        overwrite: bool,
     ) {
         let c = self.cfg();
         let m = s.moe.as_ref().expect("moe scratch for a moe model");
@@ -3039,51 +3100,73 @@ impl MetalEngine<'_> {
         let (ne, k) = (cm.n_expert, cm.n_expert_used);
         let h = B::at(&s.h);
 
-        // the shared expert first: the experts then take `a1` and `a2`
+        // overlap the shared expert with routing and routed experts when `s.q`/`s.o`
+        // (idle during FFN) can hold the shared gate/up intermediates
+        let overlap_sh = shared.is_some_and(|sh| {
+            4 * n * sh.gate.rows <= s.q.length() && 4 * n * sh.up.rows <= s.o.length()
+        });
+        let (mm_tiles, mv_tiles) = max_tiles(c, n, MM_ID_MIN);
+        let per_pair = n <= MV_ID_MAX_ROWS
+            && [gate, up, down]
+                .iter()
+                .all(|w| mv_id_kernel(w.ty).is_some());
+
         if let Some(sh) = shared {
+            let (sg, su) = if overlap_sh {
+                (B::at(&s.q), B::at(&s.o))
+            } else {
+                (B::at(&s.a1), B::at(&s.a2))
+            };
             self.concurrent(|| {
-                self.matmul(enc, &sh.gate, h, n, B::at(&s.a1));
-                self.matmul(enc, &sh.up, h, n, B::at(&s.a2));
+                self.matmul(enc, &sh.gate, h, n, sg);
+                self.matmul(enc, &sh.up, h, n, su);
                 if let Some(gate_inp) = &sh.gate_inp {
                     self.matmul(enc, gate_inp, h, n, B::at(&m.gate));
                 }
                 self.matmul(enc, router, h, n, B::at(&m.logits));
             });
-            let rows = sh.gate.rows;
-            self.elementwise(enc, Kernel::Swiglu, B::at(&s.a1), B::at(&s.a2), n * rows);
-            self.matmul(enc, &sh.down, B::at(&s.a1), n, B::at(&s.y));
+            if !overlap_sh {
+                let rows = sh.gate.rows;
+                self.elementwise(enc, Kernel::Swiglu, sg, su, n * rows);
+                self.matmul(enc, &sh.down, sg, n, B::at(&s.y));
+            }
         } else {
             self.matmul(enc, router, h, n, B::at(&m.logits));
         }
-        let (mm_tiles, mv_tiles) = max_tiles(c, n, MM_ID_MIN);
-        MetalEngine::args(
-            enc,
-            &RouteArgs {
-                n_expert: ne as i32,
-                k: k as i32,
-                sigmoid: (cm.gating == Gating::Sigmoid) as i32,
-                bias: bias.is_some() as i32,
-                norm: cm.norm_weights as i32,
-                scale: cm.weights_scale,
-            },
-        );
-        MetalEngine::bind(
-            enc,
-            &[
-                B::at(&m.logits),
-                B::at(&m.ids),
-                B::at(&m.weights),
-                // any buffer without a bias
-                B::at(bias.unwrap_or(&m.logits)),
-            ],
-        );
-        self.dispatch(enc, Kernel::MoeRoute, [n, 1, 1], [256, 1, 1], 4 * ne);
 
-        // a matvec per pair, when every type of the experts has one
-        let per_pair = n <= MV_ID_MAX_ROWS
-            && [gate, up, down]
-                .iter()
-                .all(|w| mv_id_kernel(w.ty).is_some());
+        let dispatch_route = || {
+            MetalEngine::args(
+                enc,
+                &RouteArgs {
+                    n_expert: ne as i32,
+                    k: k as i32,
+                    sigmoid: (cm.gating == Gating::Sigmoid) as i32,
+                    bias: bias.is_some() as i32,
+                    norm: cm.norm_weights as i32,
+                    scale: cm.weights_scale,
+                },
+            );
+            MetalEngine::bind(
+                enc,
+                &[
+                    B::at(&m.logits),
+                    B::at(&m.ids),
+                    B::at(&m.weights),
+                    // any buffer without a bias
+                    B::at(bias.unwrap_or(&m.logits)),
+                ],
+            );
+            self.dispatch(enc, Kernel::MoeRoute, [n, 1, 1], [256, 1, 1], 4 * ne);
+        };
+        if overlap_sh {
+            let sh = shared.unwrap();
+            self.concurrent(|| {
+                self.elementwise(enc, Kernel::Swiglu, B::at(&s.q), B::at(&s.o), n * sh.gate.rows);
+                dispatch_route();
+            });
+        } else {
+            dispatch_route();
+        }
 
         if !per_pair {
             let args = SortArgs {
@@ -3094,9 +3177,20 @@ impl MetalEngine<'_> {
             };
             // the ranks and counts, a threadgroup per expert
             let (rank, count) = (B::at(&m.rank), B(&m.rank, 4 * n * k));
-            MetalEngine::args(enc, &args);
-            MetalEngine::bind(enc, &[B::at(&m.ids), rank, count]);
-            self.dispatch(enc, Kernel::MoeRank, [ne, 1, 1], [256, 1, 1], 4 * 8);
+            let dispatch_rank = || {
+                MetalEngine::args(enc, &args);
+                MetalEngine::bind(enc, &[B::at(&m.ids), rank, count]);
+                self.dispatch(enc, Kernel::MoeRank, [ne, 1, 1], [256, 1, 1], 4 * 8);
+            };
+            if overlap_sh {
+                let sh = shared.unwrap();
+                self.concurrent(|| {
+                    self.matmul(enc, &sh.down, B::at(&s.q), n, B::at(&s.y));
+                    dispatch_rank();
+                });
+            } else {
+                dispatch_rank();
+            }
             // then the pairs in order and the tiles
             MetalEngine::args(enc, &args);
             MetalEngine::bind(
@@ -3161,19 +3255,58 @@ impl MetalEngine<'_> {
                 0,
             );
         };
+        let fused_q4k_gu = per_pair && gate.ty == GgmlType::Q4K && up.ty == GgmlType::Q4K;
         // a token's row for each of its pairs, then a row per pair; the
         // `mm_id` and `mmv_id` tiles of a matrix are disjoint pairs
         self.concurrent(|| {
-            matmul(gate, h, k, B::at(&s.a1));
-            matmul(up, h, k, B::at(&s.a2));
+            if overlap_sh && per_pair {
+                let sh = shared.unwrap();
+                self.matmul(enc, &sh.down, B::at(&s.q), n, B::at(&s.y));
+            }
+            if fused_q4k_gu {
+                MetalEngine::args(
+                    enc,
+                    &MatIdArgs {
+                        k: gate.cols as i32,
+                        rows: gate.rows as i32,
+                        x_div: k as i32,
+                        pad: 0,
+                        w_row_bytes: gate.row_bytes as u64,
+                        x_row_bytes: (gate.cols * 4) as u64,
+                        stride: gate.stride as u64,
+                    },
+                );
+                MetalEngine::bind(
+                    enc,
+                    &[
+                        B(&gate.buf, gate.offset),
+                        B(&up.buf, up.offset),
+                        h,
+                        B::at(&s.a1),
+                        B::at(&m.ids),
+                    ],
+                );
+                self.dispatch(
+                    enc,
+                    Kernel::MvIdSwigluQ4K,
+                    [gate.rows.div_ceil(8), n * k, 1],
+                    [128, 1, 1],
+                    0,
+                );
+            } else {
+                matmul(gate, h, k, B::at(&s.a1));
+                matmul(up, h, k, B::at(&s.a2));
+            }
         });
-        self.elementwise(
-            enc,
-            Kernel::Swiglu,
-            B::at(&s.a1),
-            B::at(&s.a2),
-            n * k * gate.rows,
-        );
+        if !fused_q4k_gu {
+            self.elementwise(
+                enc,
+                Kernel::Swiglu,
+                B::at(&s.a1),
+                B::at(&s.a2),
+                n * k * gate.rows,
+            );
+        }
         self.concurrent(|| matmul(down, B::at(&s.a1), 1, B::at(&m.out)));
 
         MetalEngine::args(
@@ -3188,6 +3321,7 @@ impl MetalEngine<'_> {
                     }) => 1,
                     Some(_) => 2,
                 },
+                overwrite: overwrite as i32,
             },
         );
         MetalEngine::bind(
@@ -3498,6 +3632,7 @@ mod tests {
         for (ty, rows, cols) in [
             (GgmlType::Q4_0, 72, 512),
             (GgmlType::Q8_0, 72, 512),
+            (GgmlType::Q5K, 72, 512),
             (GgmlType::Q6K, 72, 512),
             (GgmlType::Q4K, 72, 512),
             (GgmlType::Q2_0, 13, 640),
@@ -3535,7 +3670,7 @@ mod tests {
                     let h: u16 = if i % 3 == 0 { 0xA11E } else { 0x211E };
                     blk[scale_at..scale_at + 2].copy_from_slice(&h.to_le_bytes());
                     // and the f16 minimum of the types with one
-                    if ty == GgmlType::Q4K {
+                    if matches!(ty, GgmlType::Q4K | GgmlType::Q5K) {
                         blk[2..4].copy_from_slice(&0x211Eu16.to_le_bytes());
                     }
                 }
@@ -3556,7 +3691,7 @@ mod tests {
                 )
             }
             .unwrap();
-            for n in [1usize, 2, 5, 13, 40] {
+            for n in [1usize, 2, 3, 4, 5, 13, 40] {
                 let x: Vec<f32> = (0..n * cols)
                     .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
                     .collect();
@@ -3564,6 +3699,9 @@ mod tests {
                 let mut kernels = vec![];
                 if let Some((k, rpt, threads)) = mv_kernel(ty).filter(|_| n <= MV_MAX_ROWS) {
                     kernels.push((k, [rows.div_ceil(rpt), n, 1], [threads, 1, 1], 0));
+                }
+                if let Some((k, rpt, threads)) = mv_n_kernel(ty, n) {
+                    kernels.push((k, [rows.div_ceil(rpt), 1, 1], [threads, 1, 1], 0));
                 }
                 if n <= MMV_MAX_ROWS && cols.is_multiple_of(MMV_K) {
                     let k = mmv_kernel(ty).unwrap();
